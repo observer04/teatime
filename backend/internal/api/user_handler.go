@@ -252,4 +252,3 @@ func (h *UserHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 	h.logger.Info("account deleted", "user_id", userID)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "account deleted successfully"})
 }
-
