@@ -9,25 +9,35 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/observer/teatime/internal/domain"
 	"github.com/observer/teatime/internal/pubsub"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newTestCallHandler creates a CallHandler with real Manager + MemoryPubSub
-// but nil DB repos. Tests that touch DB repos will fail/panic — that's intentional
-// to show the code isn't easily unit-testable for those paths.
-func newTestCallHandler(t *testing.T) (*CallHandler, *Manager, pubsub.PubSub) {
+// newTestCallHandler creates a CallHandler backed by CallManager + MemoryPubSub
+// but nil DB repos. Tests that touch DB repos will fail/panic — that's intentional.
+func newTestCallHandler(t *testing.T) (*CallHandler, *CallManager, pubsub.PubSub) {
 	t.Helper()
 	ps := pubsub.NewMemoryPubSub()
 	t.Cleanup(func() { _ = ps.Close() })
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 	cfg := &Config{STUNURLs: []string{"stun:stun.l.google.com:19302"}}
-	mgr := NewManager(cfg, ps, logger)
+	cm := NewCallManager(cfg, nil, nil, ps, logger)
 
-	handler := NewCallHandler(mgr, nil, nil, ps, logger)
-	return handler, mgr, ps
+	handler := NewCallHandler(cm, nil, nil, ps, logger)
+	return handler, cm, ps
+}
+
+// joinTestCall is a helper to add participants to CallManager in tests.
+func joinTestCall(ctx context.Context, cm *CallManager, roomID, userID uuid.UUID, username string) {
+	sigCtx := &SignalingContext{UserID: userID, Username: username}
+	if cm.GetCall(roomID) == nil {
+		_, _ = cm.StartCall(ctx, roomID, sigCtx, domain.CallModeP2P, "video")
+	} else {
+		_, _, _ = cm.JoinCall(ctx, roomID, sigCtx)
+	}
 }
 
 // =============================================================================
@@ -158,56 +168,51 @@ func TestCallHandler_HandleLeave_NoExistingRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleLeave_UserLeavesRoom(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	userID := uuid.New()
-
-	// Pre-populate room via manager
-	_, err := mgr.JoinCall(ctx, roomID, userID, "alice")
-	require.NoError(t, err)
-
 	user2ID := uuid.New()
-	_, err = mgr.JoinCall(ctx, roomID, user2ID, "bob")
-	require.NoError(t, err)
 
-	require.NotNil(t, mgr.GetRoom(roomID))
-	require.Equal(t, 2, mgr.GetRoom(roomID).ParticipantCount())
+	// Pre-populate call via CallManager
+	joinTestCall(ctx, cm, roomID, userID, "alice")
+	joinTestCall(ctx, cm, roomID, user2ID, "bob")
+
+	require.NotNil(t, cm.GetCall(roomID))
+	require.Equal(t, 2, len(cm.GetParticipants(roomID)))
 
 	// User leaves
 	sigCtx := &SignalingContext{UserID: userID, Username: "alice"}
 	payload, _ := json.Marshal(CallLeavePayload{RoomID: roomID.String()})
-	err = handler.HandleLeave(ctx, sigCtx, payload)
+	err := handler.HandleLeave(ctx, sigCtx, payload)
 	assert.NoError(t, err)
 
-	// Room should still exist with 1 participant
-	room := mgr.GetRoom(roomID)
-	require.NotNil(t, room)
-	assert.Equal(t, 1, room.ParticipantCount())
-	assert.False(t, room.HasParticipant(userID))
-	assert.True(t, room.HasParticipant(user2ID))
+	// Call should still exist with 1 participant
+	require.NotNil(t, cm.GetCall(roomID))
+	assert.Equal(t, 1, len(cm.GetParticipants(roomID)))
+	assert.False(t, cm.IsUserInCall(roomID, userID))
+	assert.True(t, cm.IsUserInCall(roomID, user2ID))
 }
 
 func TestCallHandler_HandleLeave_LastUserLeavesDeletesRoom(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	userID := uuid.New()
 
-	// Pre-populate room
-	_, err := mgr.JoinCall(ctx, roomID, userID, "alice")
-	require.NoError(t, err)
+	// Pre-populate call
+	joinTestCall(ctx, cm, roomID, userID, "alice")
 
 	// Leave
 	sigCtx := &SignalingContext{UserID: userID, Username: "alice"}
 	payload, _ := json.Marshal(CallLeavePayload{RoomID: roomID.String()})
-	err = handler.HandleLeave(ctx, sigCtx, payload)
+	err := handler.HandleLeave(ctx, sigCtx, payload)
 	assert.NoError(t, err)
 
-	// Room should be deleted
-	assert.Nil(t, mgr.GetRoom(roomID))
+	// Call should be cleaned up
+	assert.Nil(t, cm.GetCall(roomID))
 }
 
 // =============================================================================
@@ -277,28 +282,27 @@ func TestCallHandler_HandleOffer_NoActiveCall(t *testing.T) {
 
 	callErr, ok := err.(*CallError)
 	require.True(t, ok)
-	assert.Equal(t, "no_call", callErr.Code)
+	assert.Equal(t, "not_in_call", callErr.Code)
 }
 
 func TestCallHandler_HandleOffer_TargetNotInRoom(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	// Only Alice is in the room
-	_, err := mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	require.NoError(t, err)
+	// Only Alice is in the call
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
 
 	sigCtx := &SignalingContext{UserID: aliceID, Username: "alice"}
 	payload, _ := json.Marshal(CallOfferPayload{
 		RoomID:   roomID.String(),
-		TargetID: bobID.String(), // Bob is NOT in the room
+		TargetID: bobID.String(), // Bob is NOT in the call
 		SDP:      "v=0...",
 	})
-	err = handler.HandleOffer(ctx, sigCtx, payload)
+	err := handler.HandleOffer(ctx, sigCtx, payload)
 	require.Error(t, err)
 
 	callErr, ok := err.(*CallError)
@@ -307,18 +311,16 @@ func TestCallHandler_HandleOffer_TargetNotInRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleOffer_ValidRelay(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	// Both users in room
-	_, err := mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	require.NoError(t, err)
-	_, err = mgr.JoinCall(ctx, roomID, bobID, "bob")
-	require.NoError(t, err)
+	// Both users in call
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	// Subscribe to Bob's user topic to verify relay
 	received := make(chan *pubsub.Message, 1)
@@ -389,18 +391,18 @@ func TestCallHandler_HandleAnswer_NoActiveCall(t *testing.T) {
 
 	callErr, ok := err.(*CallError)
 	require.True(t, ok)
-	assert.Equal(t, "no_call", callErr.Code)
+	assert.Equal(t, "target_not_found", callErr.Code)
 }
 
 func TestCallHandler_HandleAnswer_TargetNotInRoom(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	bobID := uuid.New()
-	charlieID := uuid.New() // Not in room
+	charlieID := uuid.New() // Not in call
 
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	sigCtx := &SignalingContext{UserID: bobID, Username: "bob"}
 	payload, _ := json.Marshal(CallAnswerPayload{
@@ -417,15 +419,15 @@ func TestCallHandler_HandleAnswer_TargetNotInRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleAnswer_ValidRelay(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	// Subscribe to Alice's topic
 	received := make(chan *pubsub.Message, 1)
@@ -490,18 +492,18 @@ func TestCallHandler_HandleICECandidate_NoActiveCall(t *testing.T) {
 
 	callErr, ok := err.(*CallError)
 	require.True(t, ok)
-	assert.Equal(t, "no_call", callErr.Code)
+	assert.Equal(t, "target_not_found", callErr.Code)
 }
 
 func TestCallHandler_HandleICECandidate_TargetNotInRoom(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	phantomID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
 
 	sigCtx := &SignalingContext{UserID: aliceID, Username: "alice"}
 	payload, _ := json.Marshal(CallICECandidatePayload{
@@ -518,15 +520,15 @@ func TestCallHandler_HandleICECandidate_TargetNotInRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleICECandidate_ValidRelay(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	received := make(chan *pubsub.Message, 1)
 	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(bobID.String()), func(ctx context.Context, msg *pubsub.Message) {
@@ -607,19 +609,19 @@ func TestCallHandler_HandleReady_NoActiveRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleReady_ValidBroadcast(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
-	// Subscribe to room topic to verify broadcast
+	// Subscribe to alice's user topic (HandleReady sends to each participant individually)
 	received := make(chan *pubsub.Message, 1)
-	sub, _ := ps.Subscribe(ctx, pubsub.Topics.Room(roomID.String()), func(ctx context.Context, msg *pubsub.Message) {
+	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(aliceID.String()), func(ctx context.Context, msg *pubsub.Message) {
 		received <- msg
 	})
 	defer func() { _ = sub.Unsubscribe() }()
@@ -637,7 +639,7 @@ func TestCallHandler_HandleReady_ValidBroadcast(t *testing.T) {
 		assert.Equal(t, roomID.String(), relayPayload["room_id"])
 		assert.Equal(t, bobID.String(), relayPayload["from_id"])
 	case <-time.After(200 * time.Millisecond):
-		t.Fatal("Room topic did not receive call.ready broadcast")
+		t.Fatal("Alice did not receive call.ready broadcast")
 	}
 }
 
@@ -678,15 +680,15 @@ func TestCallHandler_HandleMuteUpdate_NoActiveRoom(t *testing.T) {
 }
 
 func TestCallHandler_HandleMuteUpdate_RelaysToOtherParticipants(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	// Bob subscribes to receive mute updates
 	received := make(chan *pubsub.Message, 1)
@@ -719,13 +721,13 @@ func TestCallHandler_HandleMuteUpdate_RelaysToOtherParticipants(t *testing.T) {
 }
 
 func TestCallHandler_HandleMuteUpdate_DoesNotRelayBackToSender(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
 
 	// Alice subscribes to her own topic
 	selfReceived := make(chan *pubsub.Message, 1)
@@ -783,10 +785,9 @@ func TestCallHandler_HandleDeclined_InvalidCallID(t *testing.T) {
 	assert.Equal(t, "invalid_call_id", callErr.Code)
 }
 
-// HandleDeclined with nil callRepo — the handler checks h.callRepo != nil before
-// UpdateCallStatus but then unconditionally calls h.callRepo.GetCallLog which panics.
-// This is a real bug worth surfacing.
-func TestCallHandler_HandleDeclined_NilCallRepo_Panics(t *testing.T) {
+// HandleDeclined with nil callRepo — the handler now safely returns nil
+// when callRepo is nil (nil-safe guard added in refactor).
+func TestCallHandler_HandleDeclined_NilCallRepo_ReturnsNil(t *testing.T) {
 	handler, _, _ := newTestCallHandler(t)
 	ctx := context.Background()
 	sigCtx := &SignalingContext{UserID: uuid.New(), Username: "bob"}
@@ -797,11 +798,8 @@ func TestCallHandler_HandleDeclined_NilCallRepo_Panics(t *testing.T) {
 		"conversation_id": uuid.New().String(),
 	})
 
-	// This will panic because after the nil check for UpdateCallStatus,
-	// handler.callRepo.GetCallLog is called unconditionally
-	assert.Panics(t, func() {
-		_ = handler.HandleDeclined(ctx, sigCtx, payload)
-	}, "HandleDeclined panics when callRepo is nil — unconditional GetCallLog dereference")
+	err := handler.HandleDeclined(ctx, sigCtx, payload)
+	assert.NoError(t, err, "HandleDeclined should return nil when callRepo is nil")
 }
 
 // =============================================================================
@@ -809,22 +807,22 @@ func TestCallHandler_HandleDeclined_NilCallRepo_Panics(t *testing.T) {
 // =============================================================================
 
 func TestCallHandler_IsUserInRoom_UserPresent(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	userID := uuid.New()
-	_, _ = mgr.JoinCall(ctx, roomID, userID, "alice")
+	joinTestCall(ctx, cm, roomID, userID, "alice")
 
 	assert.True(t, handler.IsUserInRoom(roomID, userID))
 }
 
 func TestCallHandler_IsUserInRoom_UserNotPresent(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
-	_, _ = mgr.JoinCall(ctx, roomID, uuid.New(), "alice")
+	joinTestCall(ctx, cm, roomID, uuid.New(), "alice")
 
 	assert.False(t, handler.IsUserInRoom(roomID, uuid.New()))
 }
@@ -840,7 +838,7 @@ func TestCallHandler_IsUserInRoom_RoomDoesNotExist(t *testing.T) {
 
 func TestCallHandler_HandleDisconnect_WithNilManager(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	handler := &CallHandler{manager: nil, logger: logger}
+	handler := &CallHandler{callMgr: nil, logger: logger}
 
 	// Should not panic
 	assert.NotPanics(t, func() {
@@ -849,24 +847,24 @@ func TestCallHandler_HandleDisconnect_WithNilManager(t *testing.T) {
 }
 
 func TestCallHandler_HandleDisconnect_CleansUpFromRooms(t *testing.T) {
-	handler, mgr, _ := newTestCallHandler(t)
+	handler, cm, _ := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	// Alice disconnects
 	handler.HandleDisconnect(ctx, aliceID, "alice")
 
-	// Alice should be removed from the room
-	room := mgr.GetRoom(roomID)
-	require.NotNil(t, room, "room should still exist with Bob in it")
-	assert.False(t, room.HasParticipant(aliceID))
-	assert.True(t, room.HasParticipant(bobID))
+	// Alice should be removed from the call
+	call := cm.GetCall(roomID)
+	require.NotNil(t, call, "call should still exist with Bob in it")
+	assert.False(t, cm.IsUserInCall(roomID, aliceID))
+	assert.True(t, cm.IsUserInCall(roomID, bobID))
 }
 
 // =============================================================================
@@ -892,13 +890,13 @@ func TestCallHandler_HandleOffer_SelfTarget(t *testing.T) {
 	// because the room doesn't have you as a separate target.
 	// Actually, the room DOES have you as a participant, so this
 	// succeeds and relays to yourself — which is a potential bug.
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
 
 	selfReceived := make(chan *pubsub.Message, 1)
 	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(aliceID.String()), func(ctx context.Context, msg *pubsub.Message) {
@@ -928,15 +926,15 @@ func TestCallHandler_HandleOffer_SelfTarget(t *testing.T) {
 }
 
 func TestCallHandler_HandleOffer_MultipleOffersToSameTarget(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
 
 	received := make(chan *pubsub.Message, 10)
 	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(bobID.String()), func(ctx context.Context, msg *pubsub.Message) {
@@ -963,7 +961,7 @@ func TestCallHandler_HandleOffer_MultipleOffersToSameTarget(t *testing.T) {
 }
 
 func TestCallHandler_ThreeParticipantsP2P_MuteRelaysToBothOthers(t *testing.T) {
-	handler, mgr, ps := newTestCallHandler(t)
+	handler, cm, ps := newTestCallHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
@@ -971,9 +969,9 @@ func TestCallHandler_ThreeParticipantsP2P_MuteRelaysToBothOthers(t *testing.T) {
 	bobID := uuid.New()
 	charlieID := uuid.New()
 
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
-	_, _ = mgr.JoinCall(ctx, roomID, charlieID, "charlie")
+	joinTestCall(ctx, cm, roomID, aliceID, "alice")
+	joinTestCall(ctx, cm, roomID, bobID, "bob")
+	joinTestCall(ctx, cm, roomID, charlieID, "charlie")
 
 	bobReceived := make(chan *pubsub.Message, 1)
 	charlieReceived := make(chan *pubsub.Message, 1)

@@ -9,15 +9,16 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/observer/teatime/internal/domain"
 	"github.com/observer/teatime/internal/pubsub"
 	"github.com/pion/webrtc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newTestSFUHandler creates an SFUHandler with a real SFU, Manager, MemoryPubSub,
+// newTestSFUHandler creates an SFUHandler with a real SFU, CallManager, MemoryPubSub,
 // but nil DB repos. Tests touching convRepo/callRepo will fail — intentional.
-func newTestSFUHandler(t *testing.T) (*SFUHandler, *SFU, *Manager, pubsub.PubSub) {
+func newTestSFUHandler(t *testing.T) (*SFUHandler, *SFU, *CallManager, pubsub.PubSub) {
 	t.Helper()
 	ps := pubsub.NewMemoryPubSub()
 	t.Cleanup(func() { _ = ps.Close() })
@@ -30,10 +31,10 @@ func newTestSFUHandler(t *testing.T) (*SFUHandler, *SFU, *Manager, pubsub.PubSub
 	sfu := NewSFU(sfuCfg, ps, logger)
 
 	p2pCfg := &Config{STUNURLs: []string{"stun:stun.l.google.com:19302"}}
-	mgr := NewManager(p2pCfg, ps, logger)
+	cm := NewCallManager(p2pCfg, nil, nil, ps, logger)
 
-	handler := NewSFUHandler(sfu, mgr, nil, nil, ps, logger)
-	return handler, sfu, mgr, ps
+	handler := NewSFUHandler(sfu, cm, nil, nil, ps, logger)
+	return handler, sfu, cm, ps
 }
 
 // addSFURoomParticipant creates a minimal SFUParticipant without an actual
@@ -785,30 +786,32 @@ func TestSplitTrackKey(t *testing.T) {
 // migration events are sent to P2P participants. Since convRepo is nil, we cannot
 // test the full flow, but we can verify the P2P cleanup path.
 func TestSFUHandler_Migration_CleanupP2PRoom(t *testing.T) {
-	_, _, mgr, ps := newTestSFUHandler(t)
+	_, _, cm, ps := newTestSFUHandler(t)
 	ctx := context.Background()
 
 	roomID := uuid.New()
 	aliceID := uuid.New()
 	bobID := uuid.New()
 
-	// Set up P2P room with 2 participants
-	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
-	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+	// Set up P2P call with 2 participants via CallManager
+	aliceSigCtx := &SignalingContext{UserID: aliceID, Username: "alice"}
+	bobSigCtx := &SignalingContext{UserID: bobID, Username: "bob"}
+	_, _ = cm.StartCall(ctx, roomID, aliceSigCtx, domain.CallModeP2P, "video")
+	_, _, _ = cm.JoinCall(ctx, roomID, bobSigCtx)
 
-	require.NotNil(t, mgr.GetRoom(roomID))
-	require.Equal(t, 2, mgr.GetRoom(roomID).ParticipantCount())
+	require.NotNil(t, cm.GetCall(roomID))
+	require.Equal(t, 2, len(cm.GetParticipants(roomID)))
 
 	// Simulate migration by manually doing what HandleGroupJoin does:
-	// remove all P2P participants
+	// send migration events to P2P participants
 	aliceReceived := make(chan *pubsub.Message, 5)
 	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(aliceID.String()), func(ctx context.Context, msg *pubsub.Message) {
 		aliceReceived <- msg
 	})
 	defer func() { _ = sub.Unsubscribe() }()
 
-	p2pRoom := mgr.GetRoom(roomID)
-	for _, participant := range p2pRoom.GetParticipants() {
+	participants := cm.GetParticipants(roomID)
+	for _, participant := range participants {
 		migrationEvent := map[string]interface{}{
 			"room_id": roomID.String(),
 			"reason":  "switching_to_group",

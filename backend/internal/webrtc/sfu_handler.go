@@ -18,7 +18,7 @@ import (
 // SFUHandler processes signaling messages for group calls
 type SFUHandler struct {
 	sfu      *SFU
-	p2pMgr   *Manager // P2P manager for 1:1 calls
+	callMgr  *CallManager // Unified call lifecycle manager
 	convRepo *database.ConversationRepository
 	callRepo *database.CallRepository
 	pubsub   pubsub.PubSub
@@ -28,7 +28,7 @@ type SFUHandler struct {
 // NewSFUHandler creates a new SFU handler
 func NewSFUHandler(
 	sfu *SFU,
-	p2pMgr *Manager,
+	callMgr *CallManager,
 	convRepo *database.ConversationRepository,
 	callRepo *database.CallRepository,
 	ps pubsub.PubSub,
@@ -36,7 +36,7 @@ func NewSFUHandler(
 ) *SFUHandler {
 	return &SFUHandler{
 		sfu:      sfu,
-		p2pMgr:   p2pMgr,
+		callMgr:  callMgr,
 		convRepo: convRepo,
 		callRepo: callRepo,
 		pubsub:   ps,
@@ -110,43 +110,14 @@ func (h *SFUHandler) HandleGroupJoin(ctx context.Context, sigCtx *SignalingConte
 	if isGroup {
 		// FIX 1: Split-Brain Detection & Migration
 		// Check if there is an active P2P call for this room
-		p2pRoom := h.p2pMgr.GetRoom(roomID)
-		if p2pRoom != nil && p2pRoom.ParticipantCount() > 0 {
-			h.logger.Info("detected P2P room during group join - triggering migration", "room_id", roomID)
+		existingCall := h.callMgr.GetCall(roomID)
+		if existingCall != nil && existingCall.Mode == domain.CallModeP2P {
+			h.logger.Info("detected P2P call during group join - triggering migration", "room_id", roomID)
 
-			// Notify P2P participants to reload/reconnect, which will now route them to SFU
-			// because the conversation type is now 'group' (or implicit group)
-			migrationEvent := map[string]interface{}{
-				"room_id": roomID.String(),
-				"reason":  "switching_to_group",
-			}
-			payloadBytes, _ := json.Marshal(migrationEvent)
-
-			// Broadcast 'call.error' with specific code to force frontend reconnection
-			// Or a specific 'call.migration' event if frontend supports it
-			for _, participant := range p2pRoom.GetParticipants() {
-				msg := &pubsub.Message{
-					Topic:   pubsub.Topics.User(participant.UserID.String()),
-					Type:    EventTypeCallMigration,
-					Payload: payloadBytes,
-				}
-				if err := h.pubsub.Publish(ctx, msg.Topic, msg); err != nil {
-					h.logger.Error("failed to publish migration event", "error", err, "user_id", participant.UserID)
-				}
-			}
-
-			// Clean up the P2P room to prevent split-brain state
-			p2pCallID := p2pRoom.GetCallID()
-			p2pParticipants := p2pRoom.GetParticipants()
-			for _, participant := range p2pParticipants {
-				h.p2pMgr.LeaveCall(ctx, roomID, participant.UserID, participant.Username)
-			}
-
-			// End the P2P call log in the database
-			if p2pCallID != uuid.Nil && h.callRepo != nil {
-				h.logger.Info("ending P2P call during migration to SFU",
-					"room_id", roomID, "p2p_call_id", p2pCallID)
-				_ = h.callRepo.EndCall(ctx, p2pCallID)
+			// MigrateToSFU notifies existing P2P participants and switches mode
+			_, err := h.callMgr.MigrateToSFU(ctx, roomID)
+			if err != nil {
+				h.logger.Error("failed to migrate P2P call to SFU", "error", err)
 			}
 		}
 
@@ -164,6 +135,24 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 		"user_id", sigCtx.UserID,
 		"username", sigCtx.Username)
 
+	// Delegate call lifecycle to CallManager
+	existing := h.callMgr.GetCall(roomID)
+	var isInitiator bool
+	if existing == nil {
+		_, err := h.callMgr.StartCall(ctx, roomID, sigCtx, domain.CallModeSFU, callType)
+		if err != nil {
+			return nil, &CallError{Code: "start_failed", Message: err.Error()}
+		}
+		isInitiator = true
+	} else {
+		_, isInit, err := h.callMgr.JoinCall(ctx, roomID, sigCtx)
+		if err != nil {
+			return nil, &CallError{Code: "join_failed", Message: err.Error()}
+		}
+		isInitiator = isInit
+	}
+
+	// Join SFU-level room (creates Pion peer connection)
 	participant, err := h.sfu.JoinRoom(ctx, roomID, sigCtx.UserID, sigCtx.Username)
 	if err != nil {
 		return nil, &CallError{Code: "join_failed", Message: err.Error()}
@@ -172,48 +161,6 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 	room := h.sfu.GetRoom(roomID)
 	if room == nil {
 		return nil, &CallError{Code: "room_not_found", Message: "Room not found after join"}
-	}
-
-	// Determine if this user is the call initiator (no existing call ID means they're first)
-	isInitiator := room.GetCallID() == uuid.Nil
-
-	// Call logging: create call log for initiator, add participant for joiners
-	if h.callRepo != nil {
-		existingCallID := room.GetCallID()
-
-		if isInitiator {
-			// Zombie call cleanup: end any dangling active calls for this room
-			activeCallID, err := h.callRepo.GetActiveCallID(ctx, roomID)
-			if err == nil && activeCallID != uuid.Nil {
-				h.logger.Warn("found dangling active SFU call, cleaning up",
-					"room_id", roomID, "call_id", activeCallID)
-				_ = h.callRepo.EndCall(ctx, activeCallID)
-			}
-
-			ct := database.CallTypeVideo
-			if callType == "audio" {
-				ct = database.CallTypeAudio
-			}
-			callLog, err := h.callRepo.CreateCallLog(ctx, roomID, sigCtx.UserID, ct)
-			if err != nil {
-				h.logger.Error("failed to create SFU call log", "error", err)
-			} else {
-				_ = h.callRepo.AddParticipant(ctx, callLog.ID, sigCtx.UserID)
-				room.SetCallID(callLog.ID)
-
-				// Detect if call type is video or audio
-				dbCallType := database.CallTypeVideo
-				if callType == "audio" {
-					dbCallType = database.CallTypeAudio
-				}
-				h.broadcastIncomingCall(ctx, roomID, callLog.ID, sigCtx, dbCallType)
-			}
-		} else {
-			_ = h.callRepo.AddParticipant(ctx, existingCallID, sigCtx.UserID)
-			if room.ParticipantCount() == 2 {
-				_ = h.callRepo.StartCall(ctx, existingCallID)
-			}
-		}
 	}
 
 	// Notify other participants about new joiner
@@ -226,23 +173,8 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 		h.logger.Error("failed to create initial offer", "error", err)
 	} else {
 		offerSDP = offer
-		// optimization: we include SDP in the response, so we don't need to send it via pubsub
-		// h.sendOfferToParticipant(ctx, sigCtx.UserID, roomID, offer)
 
-		// Flush pending CANDIDATES that might have been buffered during CreateOffer
-		// The `CreateOffer` method in `sfu.go` sets LocalDescription, so `sendICECandidate`
-		// might have buffered some if they fired before SetLocalDescription returned (unlikely given lock?
-		// actually `CreateOffer` uses `pc.SetLocalDescription` internally).
-		// Wait, `sfu.go` `sendOffer` method did the flushing. Since we are NOT calling `sendOffer` (which calls `sendOfferToParticipant`),
-		// we need to make sure we replicate the sidebar effects of `sendOffer` if any.
-		// `SFUParticipant.sendOffer` does: 1. Publish JSON 2. Flush pendingCandidates.
-		// We skipped 1. We MUST do 2.
-
-		// Accessing private field `pendingCandidates` of `SFUParticipant` is not possible directly from here if it wasn't exported.
-		// But we are in `package webrtc`, so we can access it.
-		// Let's create a helper or just do it if we can access the field (it's in the same package).
-		// `participant` is `*SFUParticipant`.
-
+		// Flush pending ICE candidates that were buffered during CreateOffer
 		participant.mu.Lock()
 		candidates := participant.pendingCandidates
 		participant.pendingCandidates = nil
@@ -257,7 +189,7 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 	h.sendTrackInfo(ctx, sigCtx.UserID, room)
 
 	// Return SFU config
-	iceServers := h.p2pMgr.GetConfig().GetICEServers()
+	iceServers := h.callMgr.GetConfig().GetICEServers()
 	return &SFUConfigPayload{
 		RoomID:       roomID,
 		ICEServers:   iceServers,
@@ -268,56 +200,37 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 	}, nil
 }
 
-// joinP2P handles joining via P2P (delegates to existing manager)
+// joinP2P handles joining via P2P (delegates lifecycle to CallManager)
 func (h *SFUHandler) joinP2P(ctx context.Context, sigCtx *SignalingContext, roomID uuid.UUID, callType string) (*SFUConfigPayload, error) {
-	h.logger.Info("user joining P2P call",
+	h.logger.Info("user joining P2P call via SFUHandler",
 		"room_id", roomID,
 		"user_id", sigCtx.UserID,
 		"username", sigCtx.Username)
 
-	// Check if this is the initiator
-	room := h.p2pMgr.GetRoom(roomID)
-	existingCallID := uuid.Nil
-	if room != nil {
-		existingCallID = room.GetCallID()
-	}
-	isInitiator := existingCallID == uuid.Nil
-
-	// Join using P2P manager
-	room, err := h.p2pMgr.JoinCall(ctx, roomID, sigCtx.UserID, sigCtx.Username)
-	if err != nil {
-		return nil, &CallError{Code: "join_failed", Message: err.Error()}
-	}
-
-	// Handle call log creation for initiator
-	if isInitiator && h.callRepo != nil {
-		ct := database.CallTypeVideo
-		if callType == "audio" {
-			ct = database.CallTypeAudio
-		}
-
-		callLog, err := h.callRepo.CreateCallLog(ctx, roomID, sigCtx.UserID, ct)
+	// Delegate call lifecycle to CallManager
+	existing := h.callMgr.GetCall(roomID)
+	var isInitiator bool
+	if existing == nil {
+		_, err := h.callMgr.StartCall(ctx, roomID, sigCtx, domain.CallModeP2P, callType)
 		if err != nil {
-			h.logger.Error("failed to create call log", "error", err)
-		} else {
-			_ = h.callRepo.AddParticipant(ctx, callLog.ID, sigCtx.UserID)
-			room.SetCallID(callLog.ID)
-
-			// Broadcast incoming call to other members
-			h.broadcastIncomingCall(ctx, roomID, callLog.ID, sigCtx, ct)
+			return nil, &CallError{Code: "start_failed", Message: err.Error()}
 		}
-	} else if existingCallID != uuid.Nil && h.callRepo != nil {
-		_ = h.callRepo.AddParticipant(ctx, existingCallID, sigCtx.UserID)
-		if room.ParticipantCount() == 2 {
-			_ = h.callRepo.StartCall(ctx, existingCallID)
+		isInitiator = true
+	} else {
+		_, isInit, err := h.callMgr.JoinCall(ctx, roomID, sigCtx)
+		if err != nil {
+			return nil, &CallError{Code: "join_failed", Message: err.Error()}
 		}
+		isInitiator = isInit
 	}
 
-	iceServers := h.p2pMgr.GetConfig().GetICEServers()
+	h.callMgr.BroadcastParticipantJoined(ctx, roomID, sigCtx)
+
+	iceServers := h.callMgr.GetConfig().GetICEServers()
 	return &SFUConfigPayload{
 		RoomID:       roomID,
 		ICEServers:   iceServers,
-		Participants: room.GetParticipants(),
+		Participants: h.callMgr.GetParticipants(roomID),
 		Mode:         "p2p",
 		IsInitiator:  isInitiator,
 	}, nil
@@ -427,29 +340,21 @@ func (h *SFUHandler) HandleSFULeave(ctx context.Context, sigCtx *SignalingContex
 		return &CallError{Code: "invalid_room", Message: "Invalid room ID"}
 	}
 
+	// Remove from SFU room
 	room := h.sfu.GetRoom(roomID)
 	if room != nil {
-		// Capture call ID before removing participant
-		callID := room.GetCallID()
-
 		room.RemoveParticipant(sigCtx.UserID)
 
-		// Notify others
+		// Notify others in SFU
 		h.broadcastParticipantLeft(ctx, room, sigCtx)
 
-		// Clean up empty room and end call in DB
 		if room.ParticipantCount() == 0 {
 			h.sfu.DeleteRoom(roomID)
-
-			// End the call in the database (mirrors P2P HandleLeave behavior)
-			if callID != uuid.Nil && h.callRepo != nil {
-				h.logger.Info("ending SFU call in database", "call_id", callID, "room_id", roomID)
-				if err := h.callRepo.EndCall(ctx, callID); err != nil {
-					h.logger.Error("failed to end SFU call", "error", err, "call_id", callID)
-				}
-			}
 		}
 	}
+
+	// Remove from CallManager (handles DB cleanup when empty)
+	h.callMgr.LeaveCall(ctx, roomID, sigCtx.UserID)
 
 	h.logger.Info("user left SFU room", "room_id", roomID, "user_id", sigCtx.UserID)
 	return nil
@@ -599,51 +504,4 @@ func (h *SFUHandler) IsUserInSFURoom(roomID, userID uuid.UUID) bool {
 		return false
 	}
 	return room.GetParticipant(userID) != nil
-}
-
-func (h *SFUHandler) broadcastIncomingCall(ctx context.Context, conversationID, callID uuid.UUID, caller *SignalingContext, callType database.CallType) {
-	// Get all conversation members
-	members, err := h.convRepo.GetByID(ctx, conversationID)
-	if err != nil {
-		h.logger.Error("failed to get conversation members for broadcast", "error", err)
-		return
-	}
-
-	isGroup := false
-	if len(members.Members) > 2 {
-		isGroup = true
-	}
-
-	incomingPayload := CallIncomingPayload{
-		CallID:           callID,
-		ConversationID:   conversationID,
-		ConversationName: members.Title, // might be empty for DMs
-		CallerID:         caller.UserID,
-		CallerName:       caller.Username,
-		CallType:         string(callType),
-		IsGroup:          isGroup,
-	}
-
-	payloadBytes, err := json.Marshal(incomingPayload)
-	if err != nil {
-		h.logger.Error("failed to marshal incoming call payload", "error", err)
-		return
-	}
-
-	for _, member := range members.Members {
-		// Don't send to caller
-		if member.UserID == caller.UserID {
-			continue
-		}
-
-		msg := &pubsub.Message{
-			Topic:   pubsub.Topics.User(member.UserID.String()),
-			Type:    EventTypeCallIncoming,
-			Payload: payloadBytes,
-		}
-
-		if err := h.pubsub.Publish(ctx, msg.Topic, msg); err != nil {
-			h.logger.Error("failed to publish incoming call event", "error", err, "target_user", member.UserID)
-		}
-	}
 }

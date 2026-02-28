@@ -129,20 +129,16 @@ func (h *Hub) handleUnregister(client *Client) {
 					// User is now offline - could broadcast presence here
 
 					// Clean up WebRTC participation for this user (Ghost User fix)
-					// This handles unexpected disconnects when the last client for a user disconnects.
+					// CallManager.HandleDisconnect cleans up all active calls (both P2P and SFU lifecycle)
 					if h.callHandler != nil {
-						// Assuming HandleDisconnect takes userID and username
 						h.callHandler.HandleDisconnect(context.Background(), userID, username)
 					}
-					// SFU cleanup should also be handled if possible,
-					// but SFU interactions are often room-based and handled by room leave logic.
-					// For P2P Manager, we just added HandleDisconnect.
 				}
 			}
 		}
 	}
 
-	// Track rooms for call cleanup
+	// Track rooms for SFU Pion peer-connection cleanup
 	roomsForCallCleanup := make([]uuid.UUID, 0, len(client.rooms))
 	for roomID := range client.rooms {
 		roomsForCallCleanup = append(roomsForCallCleanup, roomID)
@@ -162,26 +158,16 @@ func (h *Hub) handleUnregister(client *Client) {
 
 	h.mu.Unlock()
 
-	// Clean up call participation for this user (they might be in active calls)
-	if userID != uuid.Nil {
+	// Clean up SFU Pion peer connections for this user (CallManager already handled call lifecycle above)
+	if userID != uuid.Nil && h.sfuHandler != nil {
 		ctx := context.Background()
 		sigCtx := &webrtc.SignalingContext{
 			UserID:   userID,
 			Username: username,
 		}
-
 		for _, roomID := range roomsForCallCleanup {
 			leavePayload := json.RawMessage(`{"room_id":"` + roomID.String() + `"}`)
-
-			// Clean up SFU participation
-			if h.sfuHandler != nil {
-				_ = h.sfuHandler.HandleSFULeave(ctx, sigCtx, leavePayload)
-			}
-
-			// Clean up P2P participation
-			if h.callHandler != nil {
-				_ = h.callHandler.HandleLeave(ctx, sigCtx, leavePayload)
-			}
+			_ = h.sfuHandler.HandleSFULeave(ctx, sigCtx, leavePayload)
 		}
 	}
 
@@ -224,6 +210,8 @@ func (h *Hub) HandleMessage(client *Client, msg *Message) {
 		h.handleCallICECandidate(client, msg.Payload)
 	case webrtc.EventTypeCallDeclined:
 		h.handleCallDeclined(client, msg.Payload)
+	case webrtc.EventTypeCallCancelled:
+		h.handleCallCancelled(client, msg.Payload)
 	case webrtc.EventTypeCallReady:
 		h.handleCallReady(client, msg.Payload)
 	case webrtc.EventTypeCallMuteUpdate:
@@ -674,6 +662,19 @@ func (h *Hub) handleCallDeclined(client *Client, payload json.RawMessage) {
 	}
 
 	_ = h.callHandler.HandleDeclined(context.Background(), sigCtx, payload)
+}
+
+func (h *Hub) handleCallCancelled(client *Client, payload json.RawMessage) {
+	if !client.IsAuthenticated() || h.callHandler == nil {
+		return
+	}
+
+	sigCtx := &webrtc.SignalingContext{
+		UserID:   client.UserID(),
+		Username: client.Username(),
+	}
+
+	_ = h.callHandler.HandleCancelled(context.Background(), sigCtx, payload)
 }
 
 func (h *Hub) handleCallReady(client *Client, payload json.RawMessage) {
