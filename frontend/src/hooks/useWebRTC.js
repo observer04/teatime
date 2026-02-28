@@ -22,6 +22,7 @@ export function useWebRTC(userId) {
   const [remoteStreams, setRemoteStreams] = React.useState({});
   const [isMuted, setIsMuted] = React.useState(false);
   const [isVideoOff, setIsVideoOff] = React.useState(false);
+  const [isScreenSharing, setIsScreenSharing] = React.useState(false);
   const [iceServers, setIceServers] = React.useState(DEFAULT_ICE_CONFIG.iceServers);
   const [error, setError] = React.useState(null);
   const [callState, setCallState] = React.useState('idle'); // idle, connecting, connected, reconnecting
@@ -71,6 +72,10 @@ export function useWebRTC(userId) {
   // SFU: Single peer connection to server
   const sfuConnection = React.useRef(null);
   const sfuPendingCandidates = React.useRef([]);
+
+  // Screen sharing refs
+  const screenStreamRef = React.useRef(null);       // The screen capture MediaStream
+  const cameraTrackRef = React.useRef(null);         // Original camera video track (to restore after stop)
 
   // Clean up peer connection (P2P mode)
   const closePeerConnection = React.useCallback((peerId) => {
@@ -549,6 +554,13 @@ export function useWebRTC(userId) {
     // Clear any pending timers
     clearCleanupTimers();
 
+    // Stop screen sharing if active
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach(t => t.stop());
+      screenStreamRef.current = null;
+    }
+    cameraTrackRef.current = null;
+
     // Send leave message
     if (callRoomIdRef.current) {
       if (callModeRef.current === 'sfu') {
@@ -587,6 +599,7 @@ export function useWebRTC(userId) {
     setParticipants([]);
     setRemoteStreams({});
     setCallState('idle');
+    setIsScreenSharing(false);
   }, [closePeerConnection, closeSFUConnection, cleanupMedia, clearCleanupTimers]);
 
   // Toggle mute
@@ -630,6 +643,126 @@ export function useWebRTC(userId) {
       }
     }
   }, [localStream]);
+
+  // Toggle screen sharing
+  const toggleScreenShare = React.useCallback(async () => {
+    if (isScreenSharing) {
+      // Stop screen sharing — restore camera track
+      const screenStream = screenStreamRef.current;
+      if (screenStream) {
+        screenStream.getTracks().forEach(t => t.stop());
+        screenStreamRef.current = null;
+      }
+
+      const cameraTrack = cameraTrackRef.current;
+      if (cameraTrack && localStreamRef.current) {
+        // Replace screen track with camera track in all peer connections
+        if (callModeRef.current === 'sfu') {
+          const pc = sfuConnection.current;
+          if (pc) {
+            const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+            if (sender) {
+              try { await sender.replaceTrack(cameraTrack); } catch (e) { console.error('Failed to restore camera track (SFU):', e); }
+            }
+          }
+        } else {
+          // P2P: replace on all peer connections
+          for (const [, pc] of peerConnections.current) {
+            const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+            if (sender) {
+              try { await sender.replaceTrack(cameraTrack); } catch (e) { console.error('Failed to restore camera track (P2P):', e); }
+            }
+          }
+        }
+
+        // Update the local stream to use camera track again
+        const stream = localStreamRef.current;
+        const oldTrack = stream.getVideoTracks()[0];
+        if (oldTrack) stream.removeTrack(oldTrack);
+        stream.addTrack(cameraTrack);
+        setLocalStream(new MediaStream(stream.getTracks()));
+      }
+
+      cameraTrackRef.current = null;
+      setIsScreenSharing(false);
+
+      // Signal screen share state to others
+      if (callRoomIdRef.current) {
+        wsService.send('call.mute_update', {
+          room_id: callRoomIdRef.current,
+          kind: 'screen',
+          muted: true
+        });
+      }
+      return;
+    }
+
+    // Start screen sharing
+    try {
+      const screenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { cursor: 'always' },
+        audio: false
+      });
+      screenStreamRef.current = screenStream;
+      const screenTrack = screenStream.getVideoTracks()[0];
+
+      // Save current camera track to restore later
+      const currentStream = localStreamRef.current;
+      if (currentStream) {
+        cameraTrackRef.current = currentStream.getVideoTracks()[0] || null;
+      }
+
+      // Replace camera track with screen track in peer connections
+      if (callModeRef.current === 'sfu') {
+        const pc = sfuConnection.current;
+        if (pc) {
+          const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+          if (sender) {
+            await sender.replaceTrack(screenTrack);
+          }
+        }
+      } else {
+        // P2P: replace on all peer connections
+        for (const [, pc] of peerConnections.current) {
+          const sender = pc.getSenders().find(s => s.track?.kind === 'video');
+          if (sender) {
+            await sender.replaceTrack(screenTrack);
+          }
+        }
+      }
+
+      // Update local stream to show screen in PiP
+      if (currentStream) {
+        const oldVideoTrack = currentStream.getVideoTracks()[0];
+        if (oldVideoTrack) currentStream.removeTrack(oldVideoTrack);
+        currentStream.addTrack(screenTrack);
+        setLocalStream(new MediaStream(currentStream.getTracks()));
+      }
+
+      setIsScreenSharing(true);
+
+      // Signal screen share state to others
+      if (callRoomIdRef.current) {
+        wsService.send('call.mute_update', {
+          room_id: callRoomIdRef.current,
+          kind: 'screen',
+          muted: false
+        });
+      }
+
+      // Handle browser "Stop sharing" button
+      screenTrack.onended = () => {
+        toggleScreenShare();
+      };
+    } catch (err) {
+      if (err.name === 'NotAllowedError') {
+        console.log('Screen share permission denied by user');
+      } else {
+        console.error('Failed to start screen sharing:', err);
+        setError('Failed to start screen sharing');
+      }
+    }
+  }, [isScreenSharing]);
 
   // Handle SFU Device Switching
   React.useEffect(() => {
@@ -1533,12 +1666,14 @@ export function useWebRTC(userId) {
     remoteStreams,
     isMuted,
     isVideoOff,
+    isScreenSharing,
     error,
     incomingCall,
     joinCall,
     leaveCall,
     toggleMute,
     toggleVideo,
+    toggleScreenShare,
     acceptCall,
     declineCall
   };

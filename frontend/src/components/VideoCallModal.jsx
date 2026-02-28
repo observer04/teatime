@@ -10,6 +10,7 @@ import {
   Minimize2,
   Users,
   ScreenShare,
+  ScreenShareOff,
   Move
 } from 'lucide-react';
 
@@ -68,7 +69,7 @@ function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
 /**
  * Local video Picture-in-Picture component (small, draggable)
  */
-function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
+function LocalVideoPiP({ stream, isMuted, isVideoOff, isScreenSharing }) {
   const videoRef = React.useRef(null);
   const pipRef = React.useRef(null);
   const [position, setPosition] = React.useState({ x: 16, y: 80 }); // Top-right with padding
@@ -186,6 +187,11 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
       
       {/* Status indicators */}
       <div className="absolute bottom-1 left-1 flex gap-1">
+        {isScreenSharing && (
+          <span className="p-1 bg-blue-500/80 rounded-full">
+            <ScreenShare className="w-2.5 h-2.5 text-white" />
+          </span>
+        )}
         {isMuted && (
           <span className="p-1 bg-red-500/80 rounded-full">
             <MicOff className="w-2.5 h-2.5 text-white" />
@@ -278,7 +284,8 @@ function WaitingScreen({ conversationName, callState }) {
  */
 function CallControls({ 
   isMuted, 
-  isVideoOff, 
+  isVideoOff,
+  isScreenSharing, 
   onToggleMute, 
   onToggleVideo, 
   onEndCall,
@@ -316,10 +323,14 @@ function CallControls({
         {/* Screen share button */}
         <button
           onClick={onScreenShare}
-          className="p-3 rounded-full bg-white/10 hover:bg-white/20 text-white transition-all"
-          title="Share screen"
+          className={`p-3 rounded-full transition-all ${
+            isScreenSharing
+              ? 'bg-blue-500 hover:bg-blue-600 text-white'
+              : 'bg-white/10 hover:bg-white/20 text-white'
+          }`}
+          title={isScreenSharing ? 'Stop sharing' : 'Share screen'}
         >
-          <ScreenShare className="w-5 h-5" />
+          {isScreenSharing ? <ScreenShareOff className="w-5 h-5" /> : <ScreenShare className="w-5 h-5" />}
         </button>
 
         {/* End call button */}
@@ -346,8 +357,10 @@ export default function VideoCallModal({
   remoteStreams,
   isMuted,
   isVideoOff,
+  isScreenSharing,
   onToggleMute,
   onToggleVideo,
+  onToggleScreenShare,
   onEndCall,
   participants,
   callState
@@ -461,6 +474,7 @@ export default function VideoCallModal({
             stream={localStream}
             isMuted={isMuted}
             isVideoOff={isVideoOff}
+            isScreenSharing={isScreenSharing}
           />
         </div>
 
@@ -468,16 +482,14 @@ export default function VideoCallModal({
         <CallControls
           isMuted={isMuted}
           isVideoOff={isVideoOff}
+          isScreenSharing={isScreenSharing}
           onToggleMute={onToggleMute}
           onToggleVideo={onToggleVideo}
           onEndCall={() => {
             onEndCall();
             onClose?.();
           }}
-          onScreenShare={() => {
-            // Screen sharing could be implemented here
-            console.log('Screen share not yet implemented');
-          }}
+          onScreenShare={onToggleScreenShare}
         />
       </div>
     </div>

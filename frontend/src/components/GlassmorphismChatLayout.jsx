@@ -89,6 +89,7 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     remoteStreams,
     isMuted,
     isVideoOff,
+    isScreenSharing,
     participants,
     incomingCall,
     error: webrtcError,
@@ -96,6 +97,7 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     leaveCall,
     toggleMute,
     toggleVideo,
+    toggleScreenShare,
     acceptCall,
     declineCall
   } = useWebRTC(user.id);
@@ -526,8 +528,10 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             remoteStreams={remoteStreams}
             isMuted={isMuted}
             isVideoOff={isVideoOff}
+            isScreenSharing={isScreenSharing}
             onToggleMute={toggleMute}
             onToggleVideo={toggleVideo}
+            onToggleScreenShare={toggleScreenShare}
             onEndCall={handleEndVideoCall}
             participants={participants}
             callState={callState}
