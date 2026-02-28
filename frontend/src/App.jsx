@@ -111,7 +111,7 @@ function App() {
             </span>
           </div>
         )}
-        <AuthPage onLogin={login} />
+        <AuthPage />
       </>
     );
   }

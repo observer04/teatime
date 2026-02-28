@@ -174,11 +174,11 @@ type MessageDeletedPayload struct {
 
 // ReceiptUpdatePayload broadcasts when message receipts are updated
 type ReceiptUpdatePayload struct {
-	MessageID      uuid.UUID  `json:"message_id"`
-	ConversationID uuid.UUID  `json:"conversation_id"`
-	UserID         uuid.UUID  `json:"user_id"`      // Who delivered/read the message
-	Status         string     `json:"status"`       // "delivered" or "read"
-	Timestamp      time.Time  `json:"timestamp"`    // When it was delivered/read
+	MessageID      uuid.UUID `json:"message_id"`
+	ConversationID uuid.UUID `json:"conversation_id"`
+	UserID         uuid.UUID `json:"user_id"`   // Who delivered/read the message
+	Status         string    `json:"status"`    // "delivered" or "read"
+	Timestamp      time.Time `json:"timestamp"` // When it was delivered/read
 }
 
 // ReceiptBatchUpdatePayload for multiple receipt updates at once
@@ -186,6 +186,6 @@ type ReceiptBatchUpdatePayload struct {
 	ConversationID uuid.UUID   `json:"conversation_id"`
 	MessageIDs     []uuid.UUID `json:"message_ids"`
 	UserID         uuid.UUID   `json:"user_id"`
-	Status         string      `json:"status"`    // "delivered" or "read"
+	Status         string      `json:"status"` // "delivered" or "read"
 	Timestamp      time.Time   `json:"timestamp"`
 }

@@ -88,20 +88,7 @@ class ApiService {
     }
   }
 
-  // Auth
-  async register(username, email, password) {
-    return this.request('/auth/register', {
-      method: 'POST',
-      body: JSON.stringify({ username, email, password }),
-    });
-  }
-
-  async login(email, password) {
-    return this.request('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    });
-  }
+  // Auth — email register/login removed (Google OAuth only)
 
   // OAuth - Get Google auth URL (redirect user here)
   getGoogleAuthURL() {

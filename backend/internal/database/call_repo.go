@@ -359,7 +359,7 @@ func (r *CallRepository) GetActiveCallID(ctx context.Context, roomID uuid.UUID) 
 		WHERE conversation_id = $1 AND status = $2
 		ORDER BY created_at DESC LIMIT 1
 	`, roomID, CallStatusActive).Scan(&callID)
-	
+
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return uuid.Nil, nil

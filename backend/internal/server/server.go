@@ -13,7 +13,6 @@ import (
 	"github.com/observer/teatime/internal/auth"
 	"github.com/observer/teatime/internal/config"
 	"github.com/observer/teatime/internal/database"
-	"github.com/observer/teatime/internal/middleware"
 	"github.com/observer/teatime/internal/storage"
 	"github.com/observer/teatime/internal/websocket"
 )
@@ -89,9 +88,7 @@ func registerRoutes(mux *http.ServeMux, cfg *config.Config, deps *Dependencies) 
 	// =========================================================================
 	// Auth routes (public) - with rate limiting for brute force protection
 	// =========================================================================
-	rateLimiter := middleware.NewRateLimiter(60) // 60 requests/min per user
-	mux.Handle("POST /auth/register", rateLimiter.Middleware(http.HandlerFunc(deps.AuthHandler.Register)))
-	mux.Handle("POST /auth/login", rateLimiter.Middleware(http.HandlerFunc(deps.AuthHandler.Login)))
+	// Email register/login removed — Google OAuth only
 	mux.HandleFunc("POST /auth/refresh", deps.AuthHandler.Refresh)
 	mux.HandleFunc("POST /auth/logout", deps.AuthHandler.Logout)
 
