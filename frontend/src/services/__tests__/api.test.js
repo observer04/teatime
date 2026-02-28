@@ -82,30 +82,7 @@ describe('ApiService', () => {
     expect(result).toEqual({});
   });
 
-  // ---- Auth endpoints ----
-
-  it('register() should POST to /auth/register', async () => {
-    mockFetchResponse({ token: 'new-jwt', user: { id: '1' } });
-
-    await apiService.register('alice', 'alice@test.com', 'pass123');
-
-    const [url, opts] = fetchSpy.mock.calls[0];
-    expect(url).toContain('/auth/register');
-    expect(opts.method).toBe('POST');
-    const body = JSON.parse(opts.body);
-    expect(body.username).toBe('alice');
-    expect(body.email).toBe('alice@test.com');
-  });
-
-  it('login() should POST to /auth/login', async () => {
-    mockFetchResponse({ token: 'jwt', user: { id: '1' } });
-
-    await apiService.login('alice@test.com', 'pass123');
-
-    const [url, opts] = fetchSpy.mock.calls[0];
-    expect(url).toContain('/auth/login');
-    expect(opts.method).toBe('POST');
-  });
+  // ---- Auth endpoints (email auth removed — Google OAuth only) ----
 
   // ---- Conversations ----
 
