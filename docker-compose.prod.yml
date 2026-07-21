@@ -23,8 +23,8 @@ services:
       - APP_ENV=production
       - SERVER_ADDR=0.0.0.0:8080
       - DATABASE_URL=postgres://${POSTGRES_USER:-teatime}:${POSTGRES_PASSWORD:-teatime}@postgres:5432/${POSTGRES_DB:-teatime}?sslmode=disable
-      - APP_BASE_URL=https://teatime.ommprakash.cloud
-      - API_BASE_URL=https://teatime.ommprakash.cloud/api
+      - APP_BASE_URL=${APP_BASE_URL:-https://teatime.ommprakash.cloud}
+      - API_BASE_URL=${API_BASE_URL:-https://teatime.ommprakash.cloud/api}
       - JWT_SIGNING_KEY=${JWT_SIGNING_KEY}
       # Google OAuth Configuration
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID}
@@ -59,6 +59,8 @@ services:
     image: caddy:2-alpine
     container_name: teatime-caddy
     restart: unless-stopped
+    environment:
+      - APP_HOST=${APP_HOST:-teatime.ommprakash.cloud}
     ports:
       - "80:80"
       - "443:443"
