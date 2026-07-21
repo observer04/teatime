@@ -4,7 +4,7 @@ TeaTime is a full-stack, production-grade real-time chat application featuring d
 
 ## Features
 
-- **Authentication**: JWT-based authentication with short-lived access tokens and long-lived refresh tokens stored in HttpOnly cookies. Google OAuth sign-in is supported as an optional feature.
+- **Authentication**: Google OAuth sign-in with JWT access tokens and refresh tokens stored in HttpOnly cookies.
 - **Direct Messages**: Private 1-on-1 conversations.
 - **Group Chat**: Create groups, add or remove members, rename, and archive conversations.
 - **Real-time Messaging**: WebSocket-based instant message delivery with cursor-paginated history and optimistic UI support.
@@ -16,7 +16,6 @@ TeaTime is a full-stack, production-grade real-time chat application featuring d
 - **User Controls**: Profile updates, privacy preferences, user search, and the ability to block or unblock other users.
 - **Interface-Driven PubSub**: A `pubsub.PubSub` interface decouples the message bus from the hub, allowing the in-memory implementation to be swapped for Redis Pub/Sub for horizontal scaling.
 - **API Documentation**: Interactive Swagger UI available at `/swagger/`.
-- **Rate Limiting**: Brute-force protection on authentication endpoints.
 
 ## Architecture
 
@@ -98,7 +97,7 @@ The REST API is organized around the following resources. Full interactive docum
 
 | Resource              | Base path                        | Description                                                    |
 | --------------------- | -------------------------------- | -------------------------------------------------------------- |
-| Authentication        | `/auth/`                         | Register, login, token refresh/logout, Google OAuth            |
+| Authentication        | `/auth/`                         | Google OAuth, username setup, token refresh, and logout        |
 | Users                 | `/users/`                        | Profile management, user search, account deletion              |
 | Conversations         | `/conversations/`                | DMs and group chats — create, update, archive, manage members  |
 | Messages              | `/conversations/{id}/messages`   | Send, paginate, search, star, and delete messages              |
@@ -106,6 +105,16 @@ The REST API is organized around the following resources. Full interactive docum
 | Calls                 | `/calls/`                        | Call history and missed call tracking                          |
 | User Blocks           | `/blocks/`                       | Block and unblock users                                        |
 | WebSocket             | `/ws`                            | Real-time event stream (see protocol below)                    |
+
+### Authentication Endpoints
+
+| Method | Endpoint                | Description                |
+| ------ | ----------------------- | -------------------------- |
+| GET    | `/auth/google`          | Start Google sign-in       |
+| GET    | `/auth/google/callback` | Complete Google sign-in    |
+| POST   | `/auth/set-username`    | Set username after sign-in |
+| POST   | `/auth/refresh`         | Refresh token              |
+| POST   | `/auth/logout`          | Logout                     |
 
 ## WebSocket Protocol
 
@@ -179,7 +188,7 @@ Run `make help` for the full list of available targets.
 
 ## Deployment
 
-The application is deployed to **Azure** via **GitHub Actions** and is live at [teatime.ommprakash.cloud](https://teatime.ommprakash.cloud).
+The application is deployed to **Azure** via **GitHub Actions** and is live at [teatime.omm.engineer](https://teatime.omm.engineer).
 
 The CI/CD pipeline builds and pushes a Docker image on every push to `main`, then deploys the updated container to the Azure host. Caddy handles TLS termination and reverse-proxies both the API and the frontend.
 

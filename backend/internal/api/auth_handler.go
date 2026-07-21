@@ -128,10 +128,6 @@ func (h *AuthHandler) setRefreshTokenCookie(w http.ResponseWriter, token string)
 
 func (h *AuthHandler) handleAuthError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, domain.ErrInvalidCredentials):
-		writeError(w, http.StatusUnauthorized, "invalid email or password")
-	case errors.Is(err, domain.ErrEmailTaken):
-		writeError(w, http.StatusConflict, "email already registered")
 	case errors.Is(err, domain.ErrUsernameTaken):
 		writeError(w, http.StatusConflict, "username already taken")
 	case errors.Is(err, domain.ErrTokenInvalid):
