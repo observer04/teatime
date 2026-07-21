@@ -44,14 +44,6 @@ func (u *User) ToPublic() PublicUser {
 	return pub
 }
 
-// Credentials stores password hash separately from user
-type Credentials struct {
-	UserID       uuid.UUID `json:"-"`
-	PasswordHash string    `json:"-"`
-	CreatedAt    time.Time `json:"-"`
-	UpdatedAt    time.Time `json:"-"`
-}
-
 // RefreshToken for JWT rotation
 type RefreshToken struct {
 	ID        uuid.UUID  `json:"id"`

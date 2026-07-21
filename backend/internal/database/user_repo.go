@@ -21,35 +21,6 @@ func NewUserRepository(db *DB) *UserRepository {
 	return &UserRepository{db: db}
 }
 
-// Create creates a new user with credentials
-func (r *UserRepository) Create(ctx context.Context, user *domain.User, passwordHash string) error {
-	tx, err := r.db.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	// Insert user
-	_, err = tx.Exec(ctx, `
-		INSERT INTO users (id, username, email, display_name, avatar_url)
-		VALUES ($1, $2, $3, $4, $5)
-	`, user.ID, user.Username, user.Email, user.DisplayName, user.AvatarURL)
-	if err != nil {
-		return err
-	}
-
-	// Insert credentials
-	_, err = tx.Exec(ctx, `
-		INSERT INTO credentials (user_id, password_hash)
-		VALUES ($1, $2)
-	`, user.ID, passwordHash)
-	if err != nil {
-		return err
-	}
-
-	return tx.Commit(ctx)
-}
-
 // GetByID finds a user by ID
 func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.User, error) {
 	user := &domain.User{}
@@ -108,27 +79,6 @@ func (r *UserRepository) GetByUsername(ctx context.Context, username string) (*d
 		return nil, domain.ErrUserNotFound
 	}
 	return user, err
-}
-
-// GetPasswordHash retrieves the password hash for a user
-func (r *UserRepository) GetPasswordHash(ctx context.Context, userID uuid.UUID) (string, error) {
-	var hash string
-	err := r.db.Pool.QueryRow(ctx, `
-		SELECT password_hash FROM credentials WHERE user_id = $1
-	`, userID).Scan(&hash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", domain.ErrUserNotFound
-	}
-	return hash, err
-}
-
-// EmailExists checks if email is already registered
-func (r *UserRepository) EmailExists(ctx context.Context, email string) (bool, error) {
-	var exists bool
-	err := r.db.Pool.QueryRow(ctx, `
-		SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)
-	`, email).Scan(&exists)
-	return exists, err
 }
 
 // UsernameExists checks if username is taken
@@ -352,12 +302,6 @@ func (r *UserRepository) DeleteUser(ctx context.Context, userID uuid.UUID) error
 
 	// Delete refresh tokens
 	_, err = tx.Exec(ctx, `DELETE FROM refresh_tokens WHERE user_id = $1`, userID)
-	if err != nil {
-		return err
-	}
-
-	// Delete credentials
-	_, err = tx.Exec(ctx, `DELETE FROM credentials WHERE user_id = $1`, userID)
 	if err != nil {
 		return err
 	}

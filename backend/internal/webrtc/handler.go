@@ -392,11 +392,13 @@ func (h *CallHandler) HandleDeclined(ctx context.Context, sigCtx *SignalingConte
 		return &CallError{Code: "invalid_call_id", Message: "Invalid call ID"}
 	}
 
+	if h.callRepo == nil {
+		return nil
+	}
+
 	// Update call status in database
-	if h.callRepo != nil {
-		if err := h.callRepo.UpdateCallStatus(ctx, callID, database.CallStatusDeclined); err != nil {
-			h.logger.Error("failed to update call status to declined", "error", err, "call_id", callID)
-		}
+	if err := h.callRepo.UpdateCallStatus(ctx, callID, database.CallStatusDeclined); err != nil {
+		h.logger.Error("failed to update call status to declined", "error", err, "call_id", callID)
 	}
 
 	// Get call log to find the caller

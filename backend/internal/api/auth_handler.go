@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -23,75 +22,8 @@ func NewAuthHandler(authService *auth.Service, logger *slog.Logger) *AuthHandler
 	}
 }
 
-// Register godoc
-//
-//	@Summary		Register a new user
-//	@Description	Create a new user account with username, email, and password
-//	@Tags			auth
-//	@Accept			json
-//	@Produce		json
-//	@Param			request	body		auth.RegisterInput	true	"Registration details"
-//	@Success		201		{object}	map[string]interface{}	"User created successfully"
-//	@Failure		400		{object}	map[string]string	"Invalid input"
-//	@Failure		409		{object}	map[string]string	"Username or email already exists"
-//	@Router			/auth/register [post]
-func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
-	var input auth.RegisterInput
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	user, tokens, err := h.auth.Register(r.Context(), input)
-	if err != nil {
-		h.handleAuthError(w, err)
-		return
-	}
-
-	// Set refresh token cookie
-	h.setRefreshTokenCookie(w, tokens.RefreshToken)
-
-	writeJSON(w, http.StatusCreated, map[string]interface{}{
-		"user":         user.ToPublic(),
-		"access_token": tokens.AccessToken,
-		"expires_at":   tokens.ExpiresAt,
-	})
-}
-
-// Login godoc
-//
-//	@Summary		Login
-//	@Description	Authenticate user with email/username and password
-//	@Tags			auth
-//	@Accept			json
-//	@Produce		json
-//	@Param			request	body		auth.LoginInput	true	"Login credentials"
-//	@Success		200		{object}	map[string]interface{}	"Login successful"
-//	@Failure		400		{object}	map[string]string	"Invalid input"
-//	@Failure		401		{object}	map[string]string	"Invalid credentials"
-//	@Router			/auth/login [post]
-func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
-	var input auth.LoginInput
-	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-
-	user, tokens, err := h.auth.Login(r.Context(), input)
-	if err != nil {
-		h.handleAuthError(w, err)
-		return
-	}
-
-	// Set refresh token cookie
-	h.setRefreshTokenCookie(w, tokens.RefreshToken)
-
-	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"user":         user.ToPublic(),
-		"access_token": tokens.AccessToken,
-		"expires_at":   tokens.ExpiresAt,
-	})
-}
+// Note: Register and Login handlers removed — Google OAuth only.
+// See OAuthHandlers for authentication flow.
 
 // Refresh godoc
 //
@@ -196,10 +128,6 @@ func (h *AuthHandler) setRefreshTokenCookie(w http.ResponseWriter, token string)
 
 func (h *AuthHandler) handleAuthError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, domain.ErrInvalidCredentials):
-		writeError(w, http.StatusUnauthorized, "invalid email or password")
-	case errors.Is(err, domain.ErrEmailTaken):
-		writeError(w, http.StatusConflict, "email already registered")
 	case errors.Is(err, domain.ErrUsernameTaken):
 		writeError(w, http.StatusConflict, "username already taken")
 	case errors.Is(err, domain.ErrTokenInvalid):

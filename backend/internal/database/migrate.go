@@ -26,7 +26,7 @@ func EnsureSchema(ctx context.Context, db *DB, migrationsDir string) error {
 	}
 
 	// 2. Check if users table exists (for legacy compatibility)
-	// If users table exists but schema_migrations doesn't (or is empty), 
+	// If users table exists but schema_migrations doesn't (or is empty),
 	// we assume the initial migration (000001) is already applied.
 	var userTableExists bool
 	err = db.Pool.QueryRow(ctx, "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'users')").Scan(&userTableExists)
@@ -57,7 +57,7 @@ func EnsureSchema(ctx context.Context, db *DB, migrationsDir string) error {
 		if len(parts) == 0 {
 			continue
 		}
-		
+
 		version, err := strconv.ParseInt(parts[0], 10, 64)
 		if err != nil {
 			slog.Warn("skipping migration file with invalid version format", "file", file)
