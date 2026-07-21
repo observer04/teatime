@@ -124,6 +124,7 @@ jobs:
             # Keep the public endpoint in sync when the deployment moves VMs.
             echo "PUBLIC_IP=${{ secrets.DEPLOY_HOST }}" >> .env
             echo "APP_HOST=${{ secrets.APP_HOST }}" >> .env
+            echo "CADDY_HOST=${{ secrets.ORIGIN_HOST }}" >> .env
             echo "APP_BASE_URL=https://${{ secrets.APP_HOST }}" >> .env
             echo "API_BASE_URL=https://${{ secrets.APP_HOST }}/api" >> .env
             echo "GOOGLE_REDIRECT_URL=https://${{ secrets.APP_HOST }}/api/auth/google/callback" >> .env

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://raw.githubusercontent.com/cloudflare/workers-sdk/main/packages/wrangler/config-schema.json",
+  "name": "teatime-origin-proxy",
+  "main": "worker.js",
+  "compatibility_date": "2026-07-21",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "teatime.omm.engineer/*",
+      "zone_name": "omm.engineer"
+    }
+  ],
+  "vars": {
+    "ORIGIN_HOST": "teatime-3f227eb7.centralindia.cloudapp.azure.com"
+  },
+  "observability": {
+    "enabled": true
+  }
+}

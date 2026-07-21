@@ -1,4 +1,4 @@
-{$APP_HOST} {
+{$CADDY_HOST} {
     # Proxy API requests (strip /api prefix)
     handle_path /api* {
         reverse_proxy backend:8080
