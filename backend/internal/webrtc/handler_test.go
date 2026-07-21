@@ -783,10 +783,8 @@ func TestCallHandler_HandleDeclined_InvalidCallID(t *testing.T) {
 	assert.Equal(t, "invalid_call_id", callErr.Code)
 }
 
-// HandleDeclined with nil callRepo — the handler checks h.callRepo != nil before
-// UpdateCallStatus but then unconditionally calls h.callRepo.GetCallLog which panics.
-// This is a real bug worth surfacing.
-func TestCallHandler_HandleDeclined_NilCallRepo_Panics(t *testing.T) {
+// HandleDeclined with nil callRepo safely returns without dereferencing it.
+func TestCallHandler_HandleDeclined_NilCallRepo_ReturnsNil(t *testing.T) {
 	handler, _, _ := newTestCallHandler(t)
 	ctx := context.Background()
 	sigCtx := &SignalingContext{UserID: uuid.New(), Username: "bob"}
@@ -797,11 +795,8 @@ func TestCallHandler_HandleDeclined_NilCallRepo_Panics(t *testing.T) {
 		"conversation_id": uuid.New().String(),
 	})
 
-	// This will panic because after the nil check for UpdateCallStatus,
-	// handler.callRepo.GetCallLog is called unconditionally
-	assert.Panics(t, func() {
-		_ = handler.HandleDeclined(ctx, sigCtx, payload)
-	}, "HandleDeclined panics when callRepo is nil — unconditional GetCallLog dereference")
+	err := handler.HandleDeclined(ctx, sigCtx, payload)
+	assert.NoError(t, err)
 }
 
 // =============================================================================
