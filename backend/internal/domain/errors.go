@@ -5,13 +5,11 @@ import "errors"
 // Domain errors - use these for consistent error handling
 var (
 	// Auth errors
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrUserNotFound       = errors.New("user not found")
-	ErrEmailTaken         = errors.New("email already registered")
-	ErrUsernameTaken      = errors.New("username already taken")
-	ErrTokenExpired       = errors.New("token has expired")
-	ErrTokenRevoked       = errors.New("token has been revoked")
-	ErrTokenInvalid       = errors.New("invalid token")
+	ErrUserNotFound  = errors.New("user not found")
+	ErrUsernameTaken = errors.New("username already taken")
+	ErrTokenExpired  = errors.New("token has expired")
+	ErrTokenRevoked  = errors.New("token has been revoked")
+	ErrTokenInvalid  = errors.New("invalid token")
 
 	// Conversation errors
 	ErrConversationNotFound = errors.New("conversation not found")

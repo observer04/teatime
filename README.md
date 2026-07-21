@@ -79,12 +79,13 @@ make dev-down
 
 ### Authentication
 
-| Method | Endpoint         | Description    |
-| ------ | ---------------- | -------------- |
-| POST   | `/auth/register` | Create account |
-| POST   | `/auth/login`    | Login          |
-| POST   | `/auth/refresh`  | Refresh token  |
-| POST   | `/auth/logout`   | Logout         |
+| Method | Endpoint                | Description                |
+| ------ | ----------------------- | -------------------------- |
+| GET    | `/auth/google`          | Start Google sign-in       |
+| GET    | `/auth/google/callback` | Complete Google sign-in    |
+| POST   | `/auth/set-username`    | Set username after sign-in |
+| POST   | `/auth/refresh`         | Refresh token              |
+| POST   | `/auth/logout`          | Logout                     |
 
 ### Conversations
 

@@ -9,7 +9,16 @@ const docTemplate = `{
     "info": {
         "description": "{{escape .Description}}",
         "title": "{{.Title}}",
-        "contact": {},
+        "termsOfService": "http://swagger.io/terms/",
+        "contact": {
+            "name": "TeaTime Support",
+            "url": "https://github.com/observer/teatime",
+            "email": "support@teatime.example.com"
+        },
+        "license": {
+            "name": "MIT",
+            "url": "https://opensource.org/licenses/MIT"
+        },
         "version": "{{.Version}}"
     },
     "host": "{{.Host}}",
@@ -43,7 +52,7 @@ const docTemplate = `{
                     "200": {
                         "description": "Download URL generated",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.AttachmentDownloadResponse"
+                            "$ref": "#/definitions/domain.AttachmentDownloadResponse"
                         }
                     },
                     "403": {
@@ -57,59 +66,6 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Attachment not found",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        "/auth/login": {
-            "post": {
-                "description": "Authenticate user with email/username and password",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "auth"
-                ],
-                "summary": "Login",
-                "parameters": [
-                    {
-                        "description": "Login credentials",
-                        "name": "request",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_auth.LoginInput"
-                        }
-                    }
-                ],
-                "responses": {
-                    "200": {
-                        "description": "Login successful",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": true
-                        }
-                    },
-                    "400": {
-                        "description": "Invalid input",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "401": {
-                        "description": "Invalid credentials",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -213,59 +169,6 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        "/auth/register": {
-            "post": {
-                "description": "Create a new user account with username, email, and password",
-                "consumes": [
-                    "application/json"
-                ],
-                "produces": [
-                    "application/json"
-                ],
-                "tags": [
-                    "auth"
-                ],
-                "summary": "Register a new user",
-                "parameters": [
-                    {
-                        "description": "Registration details",
-                        "name": "request",
-                        "in": "body",
-                        "required": true,
-                        "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_auth.RegisterInput"
-                        }
-                    }
-                ],
-                "responses": {
-                    "201": {
-                        "description": "User created successfully",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": true
-                        }
-                    },
-                    "400": {
-                        "description": "Invalid input",
-                        "schema": {
-                            "type": "object",
-                            "additionalProperties": {
-                                "type": "string"
-                            }
-                        }
-                    },
-                    "409": {
-                        "description": "Username or email already exists",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -384,6 +287,187 @@ const docTemplate = `{
                 }
             }
         },
+        "/calls": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "calls"
+                ],
+                "summary": "Get user's call history",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Limit (default 50)",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Offset (default 0)",
+                        "name": "offset",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            },
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "calls"
+                ],
+                "summary": "Create a new call log",
+                "parameters": [
+                    {
+                        "description": "Call details",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.CreateCallRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "201": {
+                        "description": "Created",
+                        "schema": {
+                            "$ref": "#/definitions/database.CallLog"
+                        }
+                    }
+                }
+            }
+        },
+        "/calls/missed/count": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "calls"
+                ],
+                "summary": "Get count of missed calls",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "integer"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/calls/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "calls"
+                ],
+                "summary": "Get a specific call",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Call ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/database.CallLog"
+                        }
+                    }
+                }
+            },
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "calls"
+                ],
+                "summary": "Update a call's status",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Call ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Call status",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/api.UpdateCallRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/conversations": {
             "get": {
                 "security": [
@@ -416,7 +500,7 @@ const docTemplate = `{
                                 "conversations": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Conversation"
+                                        "$ref": "#/definitions/domain.Conversation"
                                     }
                                 },
                                 "count": {
@@ -482,7 +566,7 @@ const docTemplate = `{
                     "201": {
                         "description": "Created",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Conversation"
+                            "$ref": "#/definitions/domain.Conversation"
                         }
                     },
                     "400": {
@@ -571,7 +655,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Conversation"
+                            "$ref": "#/definitions/domain.Conversation"
                         }
                     },
                     "401": {
@@ -638,7 +722,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Conversation"
+                            "$ref": "#/definitions/domain.Conversation"
                         }
                     },
                     "400": {
@@ -890,7 +974,7 @@ const docTemplate = `{
                                 "messages": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                                        "$ref": "#/definitions/domain.Message"
                                     }
                                 }
                             }
@@ -954,7 +1038,7 @@ const docTemplate = `{
                     "201": {
                         "description": "Created",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                            "$ref": "#/definitions/domain.Message"
                         }
                     },
                     "400": {
@@ -1027,7 +1111,7 @@ const docTemplate = `{
                                 "messages": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                                        "$ref": "#/definitions/domain.Message"
                                     }
                                 },
                                 "query": {
@@ -1225,7 +1309,7 @@ const docTemplate = `{
                                 "messages": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                                        "$ref": "#/definitions/domain.Message"
                                     }
                                 },
                                 "query": {
@@ -1290,7 +1374,7 @@ const docTemplate = `{
                                 "messages": {
                                     "type": "array",
                                     "items": {
-                                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                                        "$ref": "#/definitions/domain.Message"
                                     }
                                 }
                             }
@@ -1298,6 +1382,79 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/messages/{id}": {
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Delete a message you sent (only the sender or group admin can delete)",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "messages"
+                ],
+                "summary": "Delete message",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Message ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "type": "object",
                             "additionalProperties": {
@@ -1441,7 +1598,7 @@ const docTemplate = `{
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.UploadCompleteRequest"
+                            "$ref": "#/definitions/domain.UploadCompleteRequest"
                         }
                     }
                 ],
@@ -1510,7 +1667,7 @@ const docTemplate = `{
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.UploadInitRequest"
+                            "$ref": "#/definitions/domain.UploadInitRequest"
                         }
                     }
                 ],
@@ -1518,7 +1675,7 @@ const docTemplate = `{
                     "200": {
                         "description": "Presigned upload URL generated",
                         "schema": {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.UploadInitResponse"
+                            "$ref": "#/definitions/domain.UploadInitResponse"
                         }
                     },
                     "400": {
@@ -1613,6 +1770,113 @@ const docTemplate = `{
                                 },
                                 "display_name": {
                                     "type": "string"
+                                }
+                            }
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {}
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Permanently delete your account and all associated data",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Delete account",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/users/me/preferences": {
+            "patch": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "description": "Update privacy preferences (online status, read receipts)",
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "users"
+                ],
+                "summary": "Update preferences",
+                "parameters": [
+                    {
+                        "description": "Preferences",
+                        "name": "request",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "type": "object",
+                            "properties": {
+                                "read_receipts_enabled": {
+                                    "type": "boolean"
+                                },
+                                "show_online_status": {
+                                    "type": "boolean"
                                 }
                             }
                         }
@@ -1744,24 +2008,93 @@ const docTemplate = `{
         }
     },
     "definitions": {
-        "github_com_observer_teatime_internal_auth.LoginInput": {
+        "api.CreateCallRequest": {
             "type": "object",
             "properties": {
-                "email": {
+                "call_type": {
+                    "description": "\"video\" or \"audio\"",
                     "type": "string"
                 },
-                "password": {
+                "conversation_id": {
                     "type": "string"
                 }
             }
         },
-        "github_com_observer_teatime_internal_auth.RegisterInput": {
+        "api.UpdateCallRequest": {
             "type": "object",
             "properties": {
-                "email": {
+                "status": {
+                    "description": "\"active\", \"ended\", \"missed\", \"declined\", \"cancelled\"",
+                    "type": "string"
+                }
+            }
+        },
+        "database.CallLog": {
+            "type": "object",
+            "properties": {
+                "call_type": {
+                    "$ref": "#/definitions/database.CallType"
+                },
+                "conversation_id": {
                     "type": "string"
                 },
-                "password": {
+                "conversation_title": {
+                    "type": "string"
+                },
+                "conversation_type": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "duration_seconds": {
+                    "type": "integer"
+                },
+                "ended_at": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "initiator_id": {
+                    "type": "string"
+                },
+                "initiator_username": {
+                    "description": "Populated from joins",
+                    "type": "string"
+                },
+                "other_user": {
+                    "description": "For DMs",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/database.UserSummary"
+                        }
+                    ]
+                },
+                "participants": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/database.CallParticipant"
+                    }
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "status": {
+                    "$ref": "#/definitions/database.CallStatus"
+                }
+            }
+        },
+        "database.CallParticipant": {
+            "type": "object",
+            "properties": {
+                "joined_at": {
+                    "type": "string"
+                },
+                "left_at": {
+                    "type": "string"
+                },
+                "user_id": {
                     "type": "string"
                 },
                 "username": {
@@ -1769,7 +2102,51 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.Attachment": {
+        "database.CallStatus": {
+            "type": "string",
+            "enum": [
+                "ringing",
+                "active",
+                "ended",
+                "missed",
+                "declined",
+                "cancelled"
+            ],
+            "x-enum-varnames": [
+                "CallStatusRinging",
+                "CallStatusActive",
+                "CallStatusEnded",
+                "CallStatusMissed",
+                "CallStatusDeclined",
+                "CallStatusCancelled"
+            ]
+        },
+        "database.CallType": {
+            "type": "string",
+            "enum": [
+                "video",
+                "audio"
+            ],
+            "x-enum-varnames": [
+                "CallTypeVideo",
+                "CallTypeAudio"
+            ]
+        },
+        "database.UserSummary": {
+            "type": "object",
+            "properties": {
+                "avatar_url": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "username": {
+                    "type": "string"
+                }
+            }
+        },
+        "domain.Attachment": {
             "type": "object",
             "properties": {
                 "bucket": {
@@ -1803,14 +2180,14 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "status": {
-                    "$ref": "#/definitions/github_com_observer_teatime_internal_domain.AttachmentStatus"
+                    "$ref": "#/definitions/domain.AttachmentStatus"
                 },
                 "uploader_id": {
                     "type": "string"
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.AttachmentDownloadResponse": {
+        "domain.AttachmentDownloadResponse": {
             "type": "object",
             "properties": {
                 "attachment_id": {
@@ -1830,7 +2207,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.AttachmentStatus": {
+        "domain.AttachmentStatus": {
             "type": "string",
             "enum": [
                 "uploading",
@@ -1843,7 +2220,7 @@ const docTemplate = `{
                 "AttachmentStatusError"
             ]
         },
-        "github_com_observer_teatime_internal_domain.Conversation": {
+        "domain.Conversation": {
             "type": "object",
             "properties": {
                 "archived_at": {
@@ -1859,7 +2236,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "last_message": {
-                    "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Message"
+                    "$ref": "#/definitions/domain.Message"
                 },
                 "member_count": {
                     "type": "integer"
@@ -1868,14 +2245,14 @@ const docTemplate = `{
                     "description": "Populated on fetch",
                     "type": "array",
                     "items": {
-                        "$ref": "#/definitions/github_com_observer_teatime_internal_domain.ConversationMember"
+                        "$ref": "#/definitions/domain.ConversationMember"
                     }
                 },
                 "other_user": {
                     "description": "For DMs",
                     "allOf": [
                         {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.PublicUser"
+                            "$ref": "#/definitions/domain.PublicUser"
                         }
                     ]
                 },
@@ -1884,7 +2261,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "type": {
-                    "$ref": "#/definitions/github_com_observer_teatime_internal_domain.ConversationType"
+                    "$ref": "#/definitions/domain.ConversationType"
                 },
                 "unread_count": {
                     "type": "integer"
@@ -1894,7 +2271,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.ConversationMember": {
+        "domain.ConversationMember": {
             "type": "object",
             "properties": {
                 "conversation_id": {
@@ -1904,13 +2281,13 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "role": {
-                    "$ref": "#/definitions/github_com_observer_teatime_internal_domain.MemberRole"
+                    "$ref": "#/definitions/domain.MemberRole"
                 },
                 "user": {
                     "description": "Populated on fetch",
                     "allOf": [
                         {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.PublicUser"
+                            "$ref": "#/definitions/domain.PublicUser"
                         }
                     ]
                 },
@@ -1919,7 +2296,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.ConversationType": {
+        "domain.ConversationType": {
             "type": "string",
             "enum": [
                 "dm",
@@ -1930,7 +2307,7 @@ const docTemplate = `{
                 "ConversationTypeGroup"
             ]
         },
-        "github_com_observer_teatime_internal_domain.MemberRole": {
+        "domain.MemberRole": {
             "type": "string",
             "enum": [
                 "member",
@@ -1941,11 +2318,11 @@ const docTemplate = `{
                 "MemberRoleAdmin"
             ]
         },
-        "github_com_observer_teatime_internal_domain.Message": {
+        "domain.Message": {
             "type": "object",
             "properties": {
                 "attachment": {
-                    "$ref": "#/definitions/github_com_observer_teatime_internal_domain.Attachment"
+                    "$ref": "#/definitions/domain.Attachment"
                 },
                 "attachment_id": {
                     "description": "Link to attachment",
@@ -1963,11 +2340,15 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "receipt_status": {
+                    "description": "\"sent\", \"delivered\", \"read\"",
+                    "type": "string"
+                },
                 "sender": {
                     "description": "Populated on fetch",
                     "allOf": [
                         {
-                            "$ref": "#/definitions/github_com_observer_teatime_internal_domain.PublicUser"
+                            "$ref": "#/definitions/domain.PublicUser"
                         }
                     ]
                 },
@@ -1977,7 +2358,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.PublicUser": {
+        "domain.PublicUser": {
             "type": "object",
             "properties": {
                 "avatar_url": {
@@ -1989,12 +2370,20 @@ const docTemplate = `{
                 "id": {
                     "type": "string"
                 },
+                "is_online": {
+                    "description": "Only set if user allows showing online status",
+                    "type": "boolean"
+                },
+                "last_seen_at": {
+                    "description": "Only set if user allows showing online status",
+                    "type": "string"
+                },
                 "username": {
                     "type": "string"
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.UploadCompleteRequest": {
+        "domain.UploadCompleteRequest": {
             "type": "object",
             "properties": {
                 "attachment_id": {
@@ -2005,7 +2394,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.UploadInitRequest": {
+        "domain.UploadInitRequest": {
             "type": "object",
             "properties": {
                 "conversation_id": {
@@ -2022,7 +2411,7 @@ const docTemplate = `{
                 }
             }
         },
-        "github_com_observer_teatime_internal_domain.UploadInitResponse": {
+        "domain.UploadInitResponse": {
             "type": "object",
             "properties": {
                 "attachment_id": {
@@ -2042,17 +2431,25 @@ const docTemplate = `{
                 }
             }
         }
+    },
+    "securityDefinitions": {
+        "BearerAuth": {
+            "description": "JWT token (format: Bearer \u003ctoken\u003e)",
+            "type": "apiKey",
+            "name": "Authorization",
+            "in": "header"
+        }
     }
 }`
 
 // SwaggerInfo holds exported Swagger Info so clients can modify it
 var SwaggerInfo = &swag.Spec{
-	Version:          "",
-	Host:             "",
-	BasePath:         "",
+	Version:          "1.0",
+	Host:             "localhost:8080",
+	BasePath:         "/",
 	Schemes:          []string{},
-	Title:            "",
-	Description:      "",
+	Title:            "TeaTime API",
+	Description:      "Real-time chat application API with WebSocket support, file sharing, and video calls",
 	InfoInstanceName: "swagger",
 	SwaggerTemplate:  docTemplate,
 	LeftDelim:        "{{",

@@ -87,7 +87,7 @@ export default function LandingPage() {
           }}
           className="hidden sm:flex items-center gap-2 px-4 py-2 bg-white/10 hover:bg-white/15 border border-white/10 rounded-lg text-sm font-medium transition-all backdrop-blur-sm"
         >
-          Sign In
+          Sign in with Google
         </button>
       </nav>
 
