@@ -179,7 +179,7 @@ export default function ChatWindow({
                 value={inputValue}
                 onChange={handleInputChange}
                 placeholder="Type a message..."
-                className="flex-1 px-4 py-3 border border-gray-300 rounded-full text-gray-900 caret-green-500 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent"
+                className="flex-1 px-4 py-3 border border-gray-300 rounded-full bg-white text-gray-900 caret-green-500 placeholder:text-gray-400 focus:outline-none focus:ring-2 focus:ring-green-500 focus:border-transparent"
               />
               <button
                 type="submit"

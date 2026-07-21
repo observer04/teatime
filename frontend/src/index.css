@@ -80,7 +80,7 @@
   input,
   textarea,
   select {
-    @apply text-foreground caret-primary;
+    @apply bg-input text-foreground caret-primary;
   }
 
   input::placeholder,
