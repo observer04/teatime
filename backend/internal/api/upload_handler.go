@@ -65,57 +65,55 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userID, ok := auth.GetUserID(ctx)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req domain.UploadInitRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "invalid request", http.StatusBadRequest)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 
-	// Validate request
+	req.Filename = strings.TrimSpace(req.Filename)
+	req.MimeType = strings.ToLower(strings.TrimSpace(req.MimeType))
 	if req.ConversationID == "" || req.Filename == "" || req.MimeType == "" || req.SizeBytes <= 0 {
-		http.Error(w, "missing required fields", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "missing required fields")
 		return
 	}
-
-	// Check file size
+	if len(req.Filename) > 255 {
+		writeError(w, http.StatusBadRequest, "filename is too long")
+		return
+	}
 	if req.SizeBytes > h.maxUploadBytes {
-		http.Error(w, fmt.Sprintf("file too large (max %d bytes)", h.maxUploadBytes), http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("file too large (max %d bytes)", h.maxUploadBytes))
 		return
 	}
-
-	// Check mime type
 	if !h.isMimeTypeAllowed(req.MimeType) {
-		http.Error(w, "file type not allowed", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "file type not allowed")
 		return
 	}
 
-	// Parse conversation ID
 	convID, err := uuid.Parse(req.ConversationID)
 	if err != nil {
-		http.Error(w, "invalid conversation_id", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, "invalid conversation_id")
 		return
 	}
 
-	// Verify user is a member of the conversation
 	isMember, err := h.conversationRepo.IsMember(ctx, convID, userID)
 	if err != nil {
-		http.Error(w, "failed to verify membership", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to verify membership")
 		return
 	}
 	if !isMember {
-		http.Error(w, "not a member of this conversation", http.StatusForbidden)
+		writeError(w, http.StatusForbidden, "not a member of this conversation")
 		return
 	}
 
-	// Generate attachment ID and object key
 	attachmentID := uuid.New().String()
 	objectKey := h.generateObjectKey(req.ConversationID, attachmentID, req.Filename)
-
-	// Create attachment record in DB
 	attachment := &domain.Attachment{
 		ID:             attachmentID,
 		UploaderID:     userID.String(),
@@ -130,29 +128,27 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.attachmentRepo.CreateAttachment(ctx, attachment); err != nil {
-		http.Error(w, "failed to create attachment record", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to create attachment record")
 		return
 	}
 
-	// Generate presigned PUT URL (15 minutes expiry)
 	presignedURL, err := h.r2Storage.GeneratePresignedPutURL(ctx, objectKey, req.MimeType, 15*time.Minute)
 	if err != nil {
-		http.Error(w, "failed to generate upload URL", http.StatusInternalServerError)
+		// Avoid leaving a permanent uploading row when object storage rejected
+		// initialization. The client can retry with a fresh attachment ID.
+		_ = h.attachmentRepo.MarkAttachmentError(ctx, attachmentID)
+		writeError(w, http.StatusInternalServerError, "failed to generate upload URL")
 		return
 	}
 
-	// Return response
-	resp := domain.UploadInitResponse{
+	writeJSON(w, http.StatusOK, domain.UploadInitResponse{
 		AttachmentID: attachmentID,
 		ObjectKey:    objectKey,
 		PresignedURL: presignedURL,
 		RequiredHeaders: map[string]string{
 			"Content-Type": req.MimeType,
 		},
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	})
 }
 
 // CompleteUpload godoc
@@ -173,54 +169,51 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	userID, ok := auth.GetUserID(ctx)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
 	var req domain.UploadCompleteRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":   "invalid request",
-			"details": err.Error(),
-		})
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	if _, err := uuid.Parse(req.AttachmentID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid attachment_id")
 		return
 	}
 
-	if req.AttachmentID == "" {
-		http.Error(w, "attachment_id required", http.StatusBadRequest)
-		return
-	}
-
-	// Get attachment
 	attachment, err := h.attachmentRepo.GetAttachmentByID(ctx, req.AttachmentID)
 	if err != nil {
-		// Return detailed error for debugging
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(w).Encode(map[string]string{
-			"error":         "attachment not found",
+		writeError(w, http.StatusNotFound, "attachment not found")
+		return
+	}
+	if attachment.UploaderID != userID.String() {
+		writeError(w, http.StatusForbidden, "not authorized")
+		return
+	}
+
+	// Completion is idempotent for a client retry after it lost the response.
+	if attachment.Status == domain.AttachmentStatusReady {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status":        "completed",
 			"attachment_id": req.AttachmentID,
-			"details":       err.Error(),
 		})
 		return
 	}
-
-	// Verify uploader
-	if attachment.UploaderID != userID.String() {
-		http.Error(w, "not authorized", http.StatusForbidden)
+	if attachment.Status != domain.AttachmentStatusUploading {
+		writeError(w, http.StatusConflict, "attachment cannot be completed")
 		return
 	}
 
-	// Mark as ready
 	if err := h.attachmentRepo.MarkAttachmentReady(ctx, req.AttachmentID, req.SHA256); err != nil {
-		http.Error(w, "failed to mark attachment ready", http.StatusInternalServerError)
+		writeError(w, http.StatusConflict, "attachment could not be completed")
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"status":        "completed",
 		"attachment_id": req.AttachmentID,
 	})
@@ -242,61 +235,59 @@ func (h *UploadHandler) GetAttachmentURL(w http.ResponseWriter, r *http.Request)
 	ctx := r.Context()
 	userID, ok := auth.GetUserID(ctx)
 	if !ok {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
 
-	// Get attachment ID from path
-	attachmentID := strings.TrimPrefix(r.URL.Path, "/attachments/")
-	attachmentID = strings.TrimSuffix(attachmentID, "/url")
+	attachmentID := r.PathValue("id")
+	if _, err := uuid.Parse(attachmentID); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid attachment ID")
+		return
+	}
 
-	// Get attachment
 	attachment, err := h.attachmentRepo.GetAttachmentByID(ctx, attachmentID)
 	if err != nil {
-		http.Error(w, "attachment not found", http.StatusNotFound)
+		writeError(w, http.StatusNotFound, "attachment not found")
+		return
+	}
+	if attachment.Status != domain.AttachmentStatusReady {
+		writeError(w, http.StatusConflict, "attachment is not ready")
 		return
 	}
 
-	// Parse conversation ID
 	convID, err := uuid.Parse(attachment.ConversationID)
 	if err != nil {
-		http.Error(w, "invalid conversation_id", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "invalid conversation_id")
 		return
 	}
 
-	// Verify user is a member of the conversation
 	isMember, err := h.conversationRepo.IsMember(ctx, convID, userID)
 	if err != nil {
-		http.Error(w, "failed to verify membership", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to verify membership")
 		return
 	}
 	if !isMember {
-		http.Error(w, "not authorized", http.StatusForbidden)
+		writeError(w, http.StatusForbidden, "not authorized")
 		return
 	}
 
-	// Generate presigned GET URL (1 hour expiry)
 	downloadURL, err := h.r2Storage.GeneratePresignedGetURL(ctx, attachment.ObjectKey, 1*time.Hour)
 	if err != nil {
-		http.Error(w, "failed to generate download URL", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, "failed to generate download URL")
 		return
 	}
 
-	resp := domain.AttachmentDownloadResponse{
+	writeJSON(w, http.StatusOK, domain.AttachmentDownloadResponse{
 		AttachmentID: attachment.ID,
 		Filename:     attachment.Filename,
 		MimeType:     attachment.MimeType,
 		SizeBytes:    attachment.SizeBytes,
 		DownloadURL:  downloadURL,
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	})
 }
 
-// Helper functions
-
 func (h *UploadHandler) isMimeTypeAllowed(mimeType string) bool {
+	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
 	for _, allowed := range h.allowedMimeTypes {
 		if strings.HasPrefix(mimeType, allowed) {
 			return true
@@ -306,10 +297,6 @@ func (h *UploadHandler) isMimeTypeAllowed(mimeType string) bool {
 }
 
 func (h *UploadHandler) generateObjectKey(conversationID, attachmentID, filename string) string {
-	// Clean filename
-	ext := path.Ext(filename)
-	safeFilename := fmt.Sprintf("%s%s", attachmentID, ext)
-
-	// Format: conv/{conversation_id}/{attachment_id}.ext
-	return fmt.Sprintf("conv/%s/%s", conversationID, safeFilename)
+	extension := strings.ToLower(path.Ext(filename))
+	return fmt.Sprintf("conv/%s/%s%s", conversationID, attachmentID, extension)
 }

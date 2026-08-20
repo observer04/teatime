@@ -1,24 +1,40 @@
-import { X, FileIcon, Loader2 } from 'lucide-react'
+import { useEffect, useMemo } from 'react'
+import { FileIcon, ImageIcon, Loader2, Mic, Video, X } from 'lucide-react'
+
+function AttachmentIcon({ file }) {
+  if (file.type.startsWith('audio/')) return <Mic className="w-8 h-8 text-muted-foreground" />
+  if (file.type.startsWith('video/')) return <Video className="w-8 h-8 text-muted-foreground" />
+  if (file.type.startsWith('image/')) return <ImageIcon className="w-8 h-8 text-muted-foreground" />
+  return <FileIcon className="w-8 h-8 text-muted-foreground" />
+}
 
 export function AttachmentPreview({ file, onRemove, uploadProgress }) {
   const isImage = file.type.startsWith('image/')
   const isUploading = uploadProgress !== null && uploadProgress < 100
+  const previewUrl = useMemo(
+    () => (isImage ? URL.createObjectURL(file) : null),
+    [file, isImage],
+  )
+
+  useEffect(() => () => {
+    if (previewUrl) URL.revokeObjectURL(previewUrl)
+  }, [previewUrl])
 
   return (
     <div className="relative inline-block mr-2 mb-2">
       <div className="w-20 h-20 rounded-lg border border-border bg-secondary overflow-hidden">
-        {isImage ? (
+        {previewUrl ? (
           <img
-            src={URL.createObjectURL(file)}
+            src={previewUrl}
             alt={file.name}
             className="w-full h-full object-cover"
           />
         ) : (
           <div className="w-full h-full flex items-center justify-center">
-            <FileIcon className="w-8 h-8 text-muted-foreground" />
+            <AttachmentIcon file={file} />
           </div>
         )}
-        
+
         {isUploading && (
           <div className="absolute inset-0 bg-background/80 flex items-center justify-center">
             <div className="text-center">
@@ -33,7 +49,8 @@ export function AttachmentPreview({ file, onRemove, uploadProgress }) {
         <button
           onClick={onRemove}
           className="absolute -top-2 -right-2 w-6 h-6 rounded-full bg-destructive text-destructive-foreground hover:bg-destructive/90 flex items-center justify-center"
-          aria-label="Remove attachment"
+          aria-label={`Remove ${file.name}`}
+          type="button"
         >
           <X className="w-4 h-4" />
         </button>
@@ -54,7 +71,7 @@ export function AttachmentList({ attachments, onRemove, uploadProgress }) {
       <div className="flex flex-wrap">
         {attachments.map((file, index) => (
           <AttachmentPreview
-            key={`${file.name}-${index}`}
+            key={`${file.name}-${file.size}-${file.lastModified}-${index}`}
             file={file}
             onRemove={() => onRemove(index)}
             uploadProgress={uploadProgress?.[index] ?? null}
