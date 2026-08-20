@@ -1,37 +1,44 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-// We need to test the WebSocketService class directly.
-// The module exports a singleton, so we'll import the module and test the instance.
-// To get a fresh instance per test, we re-import.
-
-// Mock WebSocket globally
 class MockWebSocket {
+  static CONNECTING = 0;
   static OPEN = 1;
+  static CLOSING = 2;
   static CLOSED = 3;
+  static instances = [];
 
   constructor(url) {
     this.url = url;
-    this.readyState = MockWebSocket.OPEN;
-    this.onopen = null;
-    this.onmessage = null;
-    this.onclose = null;
-    this.onerror = null;
+    this.readyState = MockWebSocket.CONNECTING;
     this.sentMessages = [];
     this.closeCalled = false;
+    MockWebSocket.instances.push(this);
+  }
 
-    // Simulate connection opening
-    setTimeout(() => {
-      if (this.onopen) this.onopen();
-    }, 0);
+  open() {
+    this.readyState = MockWebSocket.OPEN;
+    this.onopen?.();
+  }
+
+  message(type, payload) {
+    this.onmessage?.({ data: JSON.stringify({ type, payload }) });
   }
 
   send(data) {
     this.sentMessages.push(JSON.parse(data));
   }
 
-  close() {
+  close(code = 1000, reason = '') {
     this.closeCalled = true;
     this.readyState = MockWebSocket.CLOSED;
+    this.closeCode = code;
+    this.closeReason = reason;
+    this.onclose?.({ code, reason });
+  }
+
+  closeFromServer(code = 1006, reason = '') {
+    this.readyState = MockWebSocket.CLOSED;
+    this.onclose?.({ code, reason });
   }
 }
 
@@ -39,80 +46,128 @@ describe('WebSocketService', () => {
   let wsService;
 
   beforeEach(async () => {
+    vi.useFakeTimers();
+    MockWebSocket.instances = [];
     vi.stubGlobal('WebSocket', MockWebSocket);
-    // Dynamic import to get fresh module each time
     vi.resetModules();
+
     const mod = await import('../../services/websocket.js');
     wsService = mod.default;
-    // Ensure clean state
-    wsService.disconnect();
     wsService.listeners = new Map();
-    wsService.reconnectAttempts = 0;
   });
 
-  it('should have null ws initially', () => {
+  afterEach(() => {
+    wsService.disconnect();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('starts without a socket', () => {
     expect(wsService.ws).toBeNull();
   });
 
-  it('on() should register callbacks and return unsubscribe', () => {
-    const cb = vi.fn();
-    const unsub = wsService.on('test.event', cb);
+  it('registers listeners and supports unsubscribe', () => {
+    const callback = vi.fn();
+    const unsubscribe = wsService.on('test.event', callback);
 
     wsService.emit('test.event', { data: 'hello' });
-    expect(cb).toHaveBeenCalledWith({ data: 'hello' });
+    expect(callback).toHaveBeenCalledWith({ data: 'hello' });
 
-    unsub();
-    wsService.emit('test.event', { data: 'after unsub' });
-    expect(cb).toHaveBeenCalledTimes(1);
+    unsubscribe();
+    wsService.emit('test.event', { data: 'after unsubscribe' });
+    expect(callback).toHaveBeenCalledTimes(1);
   });
 
-  it('emit() should call all listeners for event', () => {
-    const cb1 = vi.fn();
-    const cb2 = vi.fn();
-    wsService.on('multi', cb1);
-    wsService.on('multi', cb2);
+  it('does not report connected until protocol authentication succeeds', () => {
+    const connection = vi.fn();
+    wsService.on('connection', connection);
 
-    wsService.emit('multi', 'payload');
-    expect(cb1).toHaveBeenCalledWith('payload');
-    expect(cb2).toHaveBeenCalledWith('payload');
+    wsService.connect('jwt');
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+
+    expect(socket.sentMessages[0]).toEqual({
+      type: 'auth',
+      payload: { token: 'jwt' },
+    });
+    expect(connection).not.toHaveBeenCalledWith({ status: 'connected' });
+    expect(wsService.send('message.send', { body_text: 'too early' })).toBe(false);
+
+    socket.message('auth.success', { user_id: 'user-1' });
+    expect(connection).toHaveBeenCalledWith({ status: 'connected' });
+    expect(wsService.send('message.send', { body_text: 'hello' })).toBe(true);
   });
 
-  it('emit() should not throw for unknown event', () => {
-    expect(() => wsService.emit('nonexistent', {})).not.toThrow();
-  });
+  it('queues room intent and restores it after authentication', () => {
+    wsService.connect('jwt');
+    const socket = MockWebSocket.instances[0];
 
-  it('send() should warn and skip when not connected', () => {
-    const spy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    wsService.send('test', { data: 1 });
-    expect(spy).toHaveBeenCalledWith('WebSocket not connected');
-    spy.mockRestore();
-  });
+    expect(wsService.joinRoom('conv-1')).toBe(true);
+    expect(socket.sentMessages).toHaveLength(0);
 
-  it('send() should serialize and send when connected', () => {
-    // Manually create a mock ws
-    const mockWs = new MockWebSocket('ws://test');
-    mockWs.readyState = MockWebSocket.OPEN;
-    wsService.ws = mockWs;
+    socket.open();
+    socket.message('auth.success', { user_id: 'user-1' });
 
-    wsService.send('message.send', { body_text: 'hello' });
-
-    expect(mockWs.sentMessages).toHaveLength(1);
-    expect(mockWs.sentMessages[0]).toEqual({
-      type: 'message.send',
-      payload: { body_text: 'hello' },
+    expect(socket.sentMessages).toContainEqual({
+      type: 'room.join',
+      payload: { conversation_id: 'conv-1' },
     });
   });
 
-  it('disconnect() should close ws and set to null', () => {
-    const mockWs = new MockWebSocket('ws://test');
-    wsService.ws = mockWs;
+  it('preserves room intent across access-token rotation', () => {
+    wsService.connect('old-token');
+    const first = MockWebSocket.instances[0];
+    first.open();
+    first.message('auth.success', {});
+    wsService.joinRoom('conv-1');
 
-    wsService.disconnect();
-    expect(mockWs.closeCalled).toBe(true);
-    expect(wsService.ws).toBeNull();
+    wsService.connect('new-token');
+    const second = MockWebSocket.instances[1];
+    second.open();
+    second.message('auth.success', {});
+
+    expect(second.sentMessages).toContainEqual({
+      type: 'room.join',
+      payload: { conversation_id: 'conv-1' },
+    });
   });
 
-  it('disconnect() should be safe to call when already disconnected', () => {
-    expect(() => wsService.disconnect()).not.toThrow();
+  it('schedules a bounded reconnect after an unexpected close', () => {
+    wsService.connect('jwt');
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.message('auth.success', {});
+    socket.closeFromServer();
+
+    expect(wsService.reconnectTimer).not.toBeNull();
+    vi.runOnlyPendingTimers();
+    expect(MockWebSocket.instances).toHaveLength(2);
+  });
+
+  it('does not reconnect after an intentional disconnect', () => {
+    wsService.connect('jwt');
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    socket.message('auth.success', {});
+
+    wsService.disconnect();
+
+    expect(socket.closeCalled).toBe(true);
+    expect(wsService.ws).toBeNull();
+    expect(wsService.reconnectTimer).toBeNull();
+  });
+
+  it('emits a structured error for malformed server data', () => {
+    const errorCallback = vi.fn();
+    wsService.on('error', errorCallback);
+    wsService.connect('jwt');
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+
+    socket.onmessage({ data: '{not-json' });
+
+    expect(errorCallback).toHaveBeenCalledWith(expect.objectContaining({
+      code: 'invalid_message',
+    }));
   });
 });

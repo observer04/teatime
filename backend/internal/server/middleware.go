@@ -6,7 +6,9 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -17,10 +19,10 @@ type contextKey string
 
 const RequestIDKey contextKey = "request_id"
 
-// Middleware is a function that wraps an http.Handler
+// Middleware is a function that wraps an http.Handler.
 type Middleware func(http.Handler) http.Handler
 
-// chainMiddleware applies middleware in order (first middleware wraps outermost)
+// chainMiddleware applies middleware in order (first middleware wraps outermost).
 func chainMiddleware(h http.Handler, middlewares ...Middleware) http.Handler {
 	for i := len(middlewares) - 1; i >= 0; i-- {
 		h = middlewares[i](h)
@@ -28,7 +30,7 @@ func chainMiddleware(h http.Handler, middlewares ...Middleware) http.Handler {
 	return h
 }
 
-// requestIDMiddleware adds a unique request ID to each request
+// requestIDMiddleware adds a unique request ID to each request.
 func requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
@@ -42,37 +44,56 @@ func requestIDMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// corsMiddleware handles CORS for the frontend
+func normalizeOrigin(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+
+	return strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+}
+
+func corsOriginAllowed(cfg *config.Config, origin string) bool {
+	if origin == "" {
+		return true // Non-browser and same-origin requests generally omit Origin.
+	}
+	if cfg.IsDevelopment() {
+		return true
+	}
+	return normalizeOrigin(origin) == normalizeOrigin(cfg.AppBaseURL)
+}
+
+// corsMiddleware handles CORS for the frontend.
 func corsMiddleware(cfg *config.Config) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			origin := r.Header.Get("Origin")
+			allowed := corsOriginAllowed(cfg, origin)
 
-			// In development, allow any origin (for local network access from phone)
-			if cfg.IsDevelopment() {
-				if origin != "" {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-				} else {
-					w.Header().Set("Access-Control-Allow-Origin", "*")
-				}
+			w.Header().Add("Vary", "Origin")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+
+			if origin != "" && allowed {
+				// Reflect the validated origin. Using '*' together with credentialed
+				// refresh-token cookies is invalid and unsafe.
+				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
 				w.Header().Set("Access-Control-Max-Age", "86400")
-			} else {
-				// In production, only allow configured origin (teatime.ommprakash.cloud)
-				allowedOrigin := cfg.AppBaseURL
-				if origin == allowedOrigin || origin == "https://teatime.ommprakash.cloud" {
-					w.Header().Set("Access-Control-Allow-Origin", origin)
-					w.Header().Set("Access-Control-Allow-Credentials", "true")
-					w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID")
-					w.Header().Set("Access-Control-Max-Age", "86400")
-				}
 			}
 
-			// Handle preflight
 			if r.Method == http.MethodOptions {
+				if !allowed {
+					http.Error(w, "origin not allowed", http.StatusForbidden)
+					return
+				}
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -82,19 +103,16 @@ func corsMiddleware(cfg *config.Config) Middleware {
 	}
 }
 
-// loggingMiddleware logs each request with timing
+// loggingMiddleware logs each request with timing.
 func loggingMiddleware(logger *slog.Logger) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
-
-			// Wrap response writer to capture status code
 			wrapped := &responseWriter{ResponseWriter: w, statusCode: http.StatusOK}
 
 			next.ServeHTTP(wrapped, r)
 
 			requestID, _ := r.Context().Value(RequestIDKey).(string)
-
 			logger.Info("request",
 				"method", r.Method,
 				"path", r.URL.Path,
@@ -106,7 +124,7 @@ func loggingMiddleware(logger *slog.Logger) Middleware {
 	}
 }
 
-// recoverMiddleware catches panics and returns 500
+// recoverMiddleware catches panics and returns 500.
 func recoverMiddleware(logger *slog.Logger) Middleware {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -118,6 +136,7 @@ func recoverMiddleware(logger *slog.Logger) Middleware {
 						"request_id", requestID,
 						"stack", string(debug.Stack()),
 					)
+					w.Header().Set("Content-Type", "application/json")
 					http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
 				}
 			}()
@@ -126,7 +145,7 @@ func recoverMiddleware(logger *slog.Logger) Middleware {
 	}
 }
 
-// responseWriter wraps http.ResponseWriter to capture status code
+// responseWriter wraps http.ResponseWriter to capture status code.
 type responseWriter struct {
 	http.ResponseWriter
 	statusCode int
@@ -137,7 +156,7 @@ func (rw *responseWriter) WriteHeader(code int) {
 	rw.ResponseWriter.WriteHeader(code)
 }
 
-// Hijack implements http.Hijacker to support WebSocket upgrades
+// Hijack implements http.Hijacker to support WebSocket upgrades.
 func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if hijacker, ok := rw.ResponseWriter.(http.Hijacker); ok {
 		return hijacker.Hijack()

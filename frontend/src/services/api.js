@@ -1,101 +1,167 @@
-const _RAW_API_BASE = import.meta.env.VITE_API_BASE;
-console.log('[API Config] VITE_API_BASE:', _RAW_API_BASE);
-console.log('[API Config] Current hostname:', typeof window !== 'undefined' ? window.location.hostname : 'N/A');
+const RAW_API_BASE = import.meta.env.VITE_API_BASE?.trim();
 
-let API_BASE;
-if (typeof window !== 'undefined') {
-  const hostname = window.location.hostname;
-  
-  // If accessing via the production subdomain, use the /api path on same origin
-  if (hostname === 'teatime.ommprakash.cloud') {
-    API_BASE = window.location.origin + '/api';
-    console.log('[API Config] Using production relative API:', API_BASE);
-  } else if (_RAW_API_BASE) {
-    // For localhost or other hostnames, use the configured base
-    if (_RAW_API_BASE.includes('localhost') || _RAW_API_BASE.includes('127.0.0.1') || _RAW_API_BASE.includes('0.0.0.0')) {
-      API_BASE = _RAW_API_BASE.replace('localhost', hostname).replace('127.0.0.1', hostname).replace('0.0.0.0', hostname);
-    } else {
-      API_BASE = _RAW_API_BASE;
-    }
-  } else {
-    // Fallback for dev environments
-    API_BASE = window.location.origin.replace(':5173', ':8080');
-    console.warn('[API Config] VITE_API_BASE is undefined, falling back to:', API_BASE);
+function resolveApiBase() {
+  if (typeof window === 'undefined') {
+    return (RAW_API_BASE || 'http://localhost:8080').replace(/\/$/, '');
   }
-} else {
-  API_BASE = _RAW_API_BASE || 'http://localhost:8080';
+
+  if (!RAW_API_BASE) {
+    // Vite development server talks to the Go server directly. Production is
+    // served behind Caddy, where the API lives at /api on the same origin.
+    if (window.location.port === '5173') {
+      return `${window.location.protocol}//${window.location.hostname}:8080`;
+    }
+    return `${window.location.origin}/api`;
+  }
+
+  try {
+    const resolved = new URL(RAW_API_BASE, window.location.origin);
+    const configuredForLocalhost = ['localhost', '127.0.0.1', '0.0.0.0'].includes(resolved.hostname);
+    const browserIsRemote = !['localhost', '127.0.0.1'].includes(window.location.hostname);
+
+    // Preserve LAN/mobile development support without hard-coding an obsolete
+    // production hostname into the client bundle.
+    if (configuredForLocalhost && browserIsRemote) {
+      resolved.hostname = window.location.hostname;
+    }
+
+    return resolved.toString().replace(/\/$/, '');
+  } catch {
+    return RAW_API_BASE.replace(/\/$/, '');
+  }
 }
-console.log('[API Config] Final API_BASE:', API_BASE);
+
+const API_BASE = resolveApiBase();
 
 class ApiService {
   constructor() {
     this.baseURL = API_BASE;
-    console.debug('ApiService base URL:', this.baseURL);
+    this.refreshPromise = null;
   }
 
   getToken() {
+    if (typeof localStorage === 'undefined') return null;
     return localStorage.getItem('token');
   }
 
-  async request(endpoint, options = {}) {
-    const token = this.getToken();
-    const headers = {
-      'Content-Type': 'application/json',
-      ...options.headers,
-    };
-
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
+  setSession(accessToken, user) {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('token', accessToken);
+      if (user) {
+        localStorage.setItem('user', JSON.stringify(user));
+      }
     }
 
-    try {
-      const response = await fetch(`${this.baseURL}${endpoint}`, {
-        ...options,
-        credentials: 'include', // Send cookies (refresh token) with requests
-        headers,
-      });
-
-      let data = {};
-      try {
-        data = await response.json();
-      } catch {
-        // ignore JSON parse errors for empty responses
-        data = {};
-      }
-
-      if (!response.ok) {
-        // Handle token expiry - dispatch event before throwing
-        if (response.status === 401) {
-          console.log('[API] Auth error detected, dispatching logout event');
-          // Clear auth data immediately
-          localStorage.removeItem('token');
-          localStorage.removeItem('user');
-          // Dispatch custom event for App.jsx to handle redirect
-          window.dispatchEvent(new CustomEvent('auth:expired'));
-          // Don't throw an error for token expiry - let the redirect handle it
-          return {};
-        }
-        throw new Error(data.error || 'Request failed');
-      }
-
-      return data;
-    } catch (err) {
-      // Network errors are reported as TypeError by fetch
-      if (err instanceof TypeError || err.message === 'Failed to fetch') {
-        throw new Error('Network error: Failed to reach API. Ensure your device is on the same network and reload the app');
-      }
-      throw err;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auth:refreshed', {
+        detail: { access_token: accessToken, user },
+      }));
     }
   }
 
-  // Auth — email register/login removed (Google OAuth only)
+  clearSession({ notify = true } = {}) {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem('token');
+      localStorage.removeItem('user');
+    }
 
-  // OAuth - Get Google auth URL (redirect user here)
+    if (notify && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('auth:expired'));
+    }
+  }
+
+  async parseResponse(response) {
+    if (response.status === 204) return {};
+
+    try {
+      return await response.json();
+    } catch {
+      return {};
+    }
+  }
+
+  buildHeaders(options) {
+    const headers = { ...(options.headers || {}) };
+    const bodyIsFormData = typeof FormData !== 'undefined' && options.body instanceof FormData;
+
+    if (options.body !== undefined && !bodyIsFormData && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    const token = this.getToken();
+    if (token && !options.skipAuthorization) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+
+    return headers;
+  }
+
+  async refreshSession() {
+    if (this.refreshPromise) return this.refreshPromise;
+
+    this.refreshPromise = (async () => {
+      try {
+        const response = await fetch(`${this.baseURL}/auth/refresh`, {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+        });
+        const data = await this.parseResponse(response);
+
+        if (!response.ok || !data.access_token || !data.user) {
+          return null;
+        }
+
+        this.setSession(data.access_token, data.user);
+        return data;
+      } catch (error) {
+        // A temporary network failure must not destroy a valid refresh-token
+        // session. Callers can retry when connectivity returns.
+        throw error;
+      }
+    })().finally(() => {
+      this.refreshPromise = null;
+    });
+
+    return this.refreshPromise;
+  }
+
+  async request(endpoint, options = {}, { retryAuth = true } = {}) {
+    try {
+      const response = await fetch(`${this.baseURL}${endpoint}`, {
+        ...options,
+        credentials: 'include',
+        headers: this.buildHeaders(options),
+      });
+      const data = await this.parseResponse(response);
+
+      if (response.status === 401 && retryAuth && !options.skipAuthRefresh) {
+        const session = await this.refreshSession();
+        if (session) {
+          return this.request(endpoint, options, { retryAuth: false });
+        }
+
+        this.clearSession();
+        throw new Error('Your session has expired. Please sign in again.');
+      }
+
+      if (!response.ok) {
+        throw new Error(data.error || data.message || `Request failed with status ${response.status}`);
+      }
+
+      return data;
+    } catch (error) {
+      if (error instanceof TypeError || error?.message === 'Failed to fetch') {
+        throw new Error('Network error: TeaTime could not reach the server. Check your connection and try again.');
+      }
+      throw error;
+    }
+  }
+
   getGoogleAuthURL() {
     return `${this.baseURL}/auth/google`;
   }
 
-  // OAuth - Set username for new OAuth users
   async setUsername(username) {
     return this.request('/auth/set-username', {
       method: 'POST',
@@ -103,7 +169,17 @@ class ApiService {
     });
   }
 
-  // Users
+  async logout() {
+    try {
+      await this.request('/auth/logout', {
+        method: 'POST',
+        skipAuthRefresh: true,
+      }, { retryAuth: false });
+    } finally {
+      this.clearSession({ notify: false });
+    }
+  }
+
   async getMe() {
     return this.request('/users/me');
   }
@@ -122,17 +198,17 @@ class ApiService {
   async updatePreferences(showOnlineStatus, readReceiptsEnabled) {
     return this.request('/users/me/preferences', {
       method: 'PATCH',
-      body: JSON.stringify({ show_online_status: showOnlineStatus, read_receipts_enabled: readReceiptsEnabled }),
+      body: JSON.stringify({
+        show_online_status: showOnlineStatus,
+        read_receipts_enabled: readReceiptsEnabled,
+      }),
     });
   }
 
   async deleteAccount() {
-    return this.request('/users/me', {
-      method: 'DELETE',
-    });
+    return this.request('/users/me', { method: 'DELETE' });
   }
 
-  // Conversations
   async getConversations() {
     return this.request('/conversations');
   }
@@ -159,60 +235,43 @@ class ApiService {
   }
 
   async removeMember(conversationId, userId) {
-    return this.request(`/conversations/${conversationId}/members/${userId}`, {
-      method: 'DELETE',
-    });
+    return this.request(`/conversations/${conversationId}/members/${userId}`, { method: 'DELETE' });
   }
 
   async getMessages(conversationId, before = null, limit = 50) {
     let url = `/conversations/${conversationId}/messages?limit=${limit}`;
-    if (before) {
-      url += `&before=${encodeURIComponent(before)}`;
-    }
+    if (before) url += `&before=${encodeURIComponent(before)}`;
     return this.request(url);
   }
 
-  // Archive
   async archiveConversation(conversationId) {
-    return this.request(`/conversations/${conversationId}/archive`, {
-      method: 'POST',
-    });
+    return this.request(`/conversations/${conversationId}/archive`, { method: 'POST' });
   }
 
   async unarchiveConversation(conversationId) {
-    return this.request(`/conversations/${conversationId}/unarchive`, {
-      method: 'POST',
-    });
+    return this.request(`/conversations/${conversationId}/unarchive`, { method: 'POST' });
   }
 
   async getArchivedConversations() {
     return this.request('/conversations?archived=true');
   }
 
-  // Starred Messages
   async starMessage(messageId) {
-    return this.request(`/messages/${messageId}/star`, {
-      method: 'POST',
-    });
+    return this.request(`/messages/${messageId}/star`, { method: 'POST' });
   }
 
   async unstarMessage(messageId) {
-    return this.request(`/messages/${messageId}/star`, {
-      method: 'DELETE',
-    });
+    return this.request(`/messages/${messageId}/star`, { method: 'DELETE' });
   }
 
   async deleteMessage(messageId) {
-    return this.request(`/messages/${messageId}`, {
-      method: 'DELETE',
-    });
+    return this.request(`/messages/${messageId}`, { method: 'DELETE' });
   }
 
   async getStarredMessages(limit = 50) {
     return this.request(`/messages/starred?limit=${limit}`);
   }
 
-  // Search
   async searchMessages(conversationId, query, limit = 50) {
     return this.request(`/conversations/${conversationId}/messages/search?q=${encodeURIComponent(query)}&limit=${limit}`);
   }
@@ -221,7 +280,6 @@ class ApiService {
     return this.request(`/messages/search?q=${encodeURIComponent(query)}&limit=${limit}`);
   }
 
-  // Read Status
   async markConversationRead(conversationId, messageId = null) {
     return this.request(`/conversations/${conversationId}/read`, {
       method: 'POST',
@@ -230,15 +288,9 @@ class ApiService {
   }
 
   async markAllConversationsRead() {
-    return this.request('/conversations/mark-all-read', {
-      method: 'POST',
-    });
+    return this.request('/conversations/mark-all-read', { method: 'POST' });
   }
 
-  // =========================================================================
-  // Call History
-  // =========================================================================
-  
   async getCallHistory(limit = 50, offset = 0) {
     return this.request(`/calls?limit=${limit}&offset=${offset}`);
   }
