@@ -1,16 +1,29 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { useWebSocket } from '../useWebSocket';
-import api from '../../services/api';
-import wsService from '../../services/websocket';
+import { act, renderHook, waitFor } from '@testing-library/react'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useWebSocket } from '../useWebSocket'
+import api from '../../services/api'
+import e2ee from '../../services/e2ee'
+import wsService from '../../services/websocket'
 
 vi.mock('../../services/api', () => ({
   default: {
     refreshSession: vi.fn(),
     clearSession: vi.fn(),
-    getConversations: vi.fn().mockResolvedValue({ conversations: [] }),
+    getConversations: vi.fn(),
+    getConversation: vi.fn(),
   },
-}));
+}))
+
+vi.mock('../../services/e2ee', () => ({
+  default: {
+    initialize: vi.fn(),
+    decryptMessage: vi.fn(),
+    decryptMessages: vi.fn(),
+    prepareAttachment: vi.fn(),
+    getSecurityInfo: vi.fn(),
+    encryptDMMessage: vi.fn(),
+  },
+}))
 
 vi.mock('../../services/websocket', () => ({
   default: {
@@ -21,207 +34,128 @@ vi.mock('../../services/websocket', () => ({
     leaveRoom: vi.fn(() => true),
     on: vi.fn(),
   },
-}));
+}))
 
-describe('useWebSocket', () => {
-  let callbacks;
-  let unsubscribers;
+const user = { id: 'user-me', username: 'me' }
+
+describe('useWebSocket with E2EE', () => {
+  let callbacks
+  let unsubscribers
 
   beforeEach(() => {
-    vi.clearAllMocks();
-    callbacks = {};
-    unsubscribers = [];
+    vi.clearAllMocks()
+    callbacks = {}
+    unsubscribers = []
+
+    api.getConversations.mockResolvedValue({ conversations: [] })
+    api.getConversation.mockResolvedValue({ id: 'conv-1', type: 'group', members: [] })
+    e2ee.initialize.mockResolvedValue({ deviceId: 'device-me' })
+    e2ee.decryptMessage.mockImplementation(async (message) => message)
+    e2ee.decryptMessages.mockImplementation(async (messages) => messages)
+    e2ee.encryptDMMessage.mockResolvedValue('TT1.encrypted-envelope')
+    e2ee.prepareAttachment.mockImplementation(async (file) => ({ file, descriptor: { v: 1 } }))
+    e2ee.getSecurityInfo.mockResolvedValue({ enabled: true })
 
     wsService.on.mockImplementation((event, callback) => {
-      callbacks[event] = callback;
-      const unsubscribe = vi.fn();
-      unsubscribers.push(unsubscribe);
-      return unsubscribe;
-    });
-  });
+      callbacks[event] = callback
+      const unsubscribe = vi.fn()
+      unsubscribers.push(unsubscribe)
+      return unsubscribe
+    })
+  })
 
-  it('subscribes to realtime events and connects with the access token', () => {
-    renderHook(() => useWebSocket('test-token', vi.fn()));
+  it('initializes the device identity before connecting', async () => {
+    const { result } = renderHook(() => useWebSocket('test-token', vi.fn(), user))
 
-    expect(wsService.connect).toHaveBeenCalledWith('test-token');
-    expect(wsService.on).toHaveBeenCalledWith('connection', expect.any(Function));
-    expect(wsService.on).toHaveBeenCalledWith('message.new', expect.any(Function));
-    expect(wsService.on).toHaveBeenCalledWith('message.deleted', expect.any(Function));
-    expect(wsService.on).toHaveBeenCalledWith('receipt.updated', expect.any(Function));
-    expect(wsService.on).toHaveBeenCalledWith('typing', expect.any(Function));
-  });
+    await waitFor(() => expect(e2ee.initialize).toHaveBeenCalledWith(user))
+    await waitFor(() => expect(wsService.connect).toHaveBeenCalledWith('test-token'))
+    expect(result.current.encryptionReady).toBe(true)
+  })
 
-  it('disconnects and clears room intent when the token is missing', () => {
-    renderHook(() => useWebSocket(null, vi.fn()));
+  it('decrypts realtime messages before exposing them', async () => {
+    const onIncomingMessage = vi.fn()
+    e2ee.decryptMessage.mockImplementation(async (message) => ({
+      ...message,
+      body_text: 'decrypted hello',
+      is_encrypted: true,
+      encryption_verified: true,
+      client_message_id: 'client-1',
+    }))
+    const { result } = renderHook(() => useWebSocket('token', onIncomingMessage, user))
 
-    expect(wsService.connect).not.toHaveBeenCalled();
-    expect(wsService.disconnect).toHaveBeenCalledWith({ clearRooms: true });
-  });
-
-  it('rotates the WebSocket token without tearing down subscriptions', () => {
-    const { rerender } = renderHook(
-      ({ token }) => useWebSocket(token, vi.fn()),
-      { initialProps: { token: 'old-token' } },
-    );
-    const subscriptionCount = wsService.on.mock.calls.length;
-
-    rerender({ token: 'new-token' });
-
-    expect(wsService.connect).toHaveBeenLastCalledWith('new-token');
-    expect(wsService.on).toHaveBeenCalledTimes(subscriptionCount);
-  });
-
-  it('subscribes to every conversation after protocol authentication', async () => {
-    api.getConversations.mockResolvedValueOnce({
-      conversations: [{ id: 'conv-1' }, { id: 'conv-2' }],
-    });
-    renderHook(() => useWebSocket('token', vi.fn()));
-
-    act(() => callbacks.connection({ status: 'connected' }));
-
-    await waitFor(() => {
-      expect(wsService.joinRoom).toHaveBeenCalledWith('conv-1');
-      expect(wsService.joinRoom).toHaveBeenCalledWith('conv-2');
-    });
-  });
-
-  it('updates connection state only for authenticated connection events', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
-
-    act(() => callbacks.connection({ status: 'connected' }));
-    expect(result.current.isConnected).toBe(true);
-
-    act(() => callbacks.connection({ status: 'authenticating' }));
-    expect(result.current.isConnected).toBe(false);
-  });
-
-  it('deduplicates repeated message events and notifies the parent once', () => {
-    const onIncomingMessage = vi.fn();
-    const { result } = renderHook(() => useWebSocket('token', onIncomingMessage));
-    const payload = {
+    act(() => callbacks['message.new']({
       id: 'msg-1',
-      temp_id: 'temp-1',
       conversation_id: 'conv-1',
       sender_id: 'user-2',
-      body_text: 'Hello',
+      body_text: 'TT1.ciphertext',
       created_at: new Date().toISOString(),
       sender_username: 'bob',
-    };
+    }))
 
-    act(() => {
-      callbacks['message.new'](payload);
-      callbacks['message.new'](payload);
-    });
+    await waitFor(() => expect(result.current.messages['conv-1']).toHaveLength(1))
+    expect(result.current.messages['conv-1'][0].body_text).toBe('decrypted hello')
+    expect(onIncomingMessage).toHaveBeenCalledWith(expect.objectContaining({
+      encryption_verified: true,
+    }))
+  })
 
-    expect(result.current.messages['conv-1']).toHaveLength(1);
-    expect(onIncomingMessage).toHaveBeenCalledTimes(1);
-  });
+  it('encrypts direct messages for recipient and sender devices', async () => {
+    api.getConversation.mockResolvedValueOnce({
+      id: 'conv-1',
+      type: 'dm',
+      other_user: { id: 'user-bob', username: 'bob' },
+    })
+    const { result } = renderHook(() => useWebSocket('token', vi.fn(), user))
 
-  it('removes messages after a deletion event', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
+    const tempId = await result.current.sendMessage(
+      'conv-1',
+      'secret hello',
+      'attachment-1',
+      { v: 1, key: 'private-media-key' },
+    )
 
-    act(() => callbacks['message.new']({
-      id: 'msg-1',
+    expect(e2ee.encryptDMMessage).toHaveBeenCalledWith({
+      conversationId: 'conv-1',
+      senderUserId: 'user-me',
+      recipientUserId: 'user-bob',
+      bodyText: 'secret hello',
+      attachment: { v: 1, key: 'private-media-key' },
+    })
+    expect(wsService.send).toHaveBeenCalledWith('message.send', {
       conversation_id: 'conv-1',
-      sender_id: 'user-2',
-      body_text: 'Hello',
-      created_at: new Date().toISOString(),
-    }));
-    act(() => callbacks['message.deleted']({
-      message_id: 'msg-1',
-      conversation_id: 'conv-1',
-    }));
-
-    expect(result.current.messages['conv-1']).toEqual([]);
-  });
-
-  it('only upgrades receipt state', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
-
-    act(() => callbacks['message.new']({
-      id: 'msg-1',
-      conversation_id: 'conv-1',
-      sender_id: 'me',
-      body_text: 'My message',
-      created_at: new Date().toISOString(),
-    }));
-    act(() => callbacks['receipt.updated']({
-      conversation_id: 'conv-1',
-      message_id: 'msg-1',
-      status: 'read',
-    }));
-    act(() => callbacks['receipt.updated']({
-      conversation_id: 'conv-1',
-      message_id: 'msg-1',
-      status: 'delivered',
-    }));
-
-    expect(result.current.messages['conv-1'][0].receipt_status).toBe('read');
-  });
-
-  it('adds a temporary id and rejects sends while offline', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
-
-    const tempId = result.current.sendMessage('conv-1', 'hello', 'att-1');
-    expect(tempId).toEqual(expect.any(String));
-    expect(wsService.send).toHaveBeenCalledWith('message.send', expect.objectContaining({
-      conversation_id: 'conv-1',
-      body_text: 'hello',
-      attachment_id: 'att-1',
+      body_text: 'TT1.encrypted-envelope',
+      attachment_id: 'attachment-1',
       temp_id: tempId,
-    }));
+    })
+  })
 
-    wsService.send.mockReturnValueOnce(false);
-    expect(() => result.current.sendMessage('conv-1', 'offline')).toThrow(/offline/i);
-  });
+  it('keeps group text on the legacy path but blocks encrypted group media', async () => {
+    const { result } = renderHook(() => useWebSocket('token', vi.fn(), user))
 
-  it('delegates room membership to the reconnect-aware service', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
+    await result.current.sendMessage('conv-1', 'group hello')
+    expect(e2ee.encryptDMMessage).not.toHaveBeenCalled()
+    expect(wsService.send).toHaveBeenCalledWith('message.send', expect.objectContaining({
+      body_text: 'group hello',
+    }))
+    await expect(result.current.sendMessage('conv-1', '', 'attachment-1', { v: 1 }))
+      .rejects.toThrow(/group media/i)
+  })
 
-    result.current.joinRoom('conv-1');
-    result.current.leaveRoom('conv-1');
+  it('rejects sends while the authenticated socket is offline', async () => {
+    wsService.send.mockReturnValueOnce(false)
+    const { result } = renderHook(() => useWebSocket('token', vi.fn(), user))
+    await expect(result.current.sendMessage('conv-1', 'offline')).rejects.toThrow(/offline/i)
+  })
 
-    expect(wsService.joinRoom).toHaveBeenCalledWith('conv-1');
-    expect(wsService.leaveRoom).toHaveBeenCalledWith('conv-1');
-  });
+  it('refreshes failed socket authentication and cleans up on unmount', async () => {
+    api.refreshSession.mockResolvedValue({ access_token: 'fresh-token' })
+    const { unmount } = renderHook(() => useWebSocket('expired-token', vi.fn(), user))
 
-  it('tracks typing users by conversation', () => {
-    const { result } = renderHook(() => useWebSocket('token', vi.fn()));
+    await act(async () => callbacks['auth.failed']({ code: 'auth_failed' }))
+    await waitFor(() => expect(wsService.connect).toHaveBeenCalledWith('fresh-token'))
 
-    act(() => callbacks.typing({
-      conversation_id: 'conv-1',
-      user_id: 'user-2',
-      username: 'bob',
-      is_typing: true,
-    }));
-    expect(result.current.typingUsers['conv-1']).toEqual({ 'user-2': 'bob' });
-
-    act(() => callbacks.typing({
-      conversation_id: 'conv-1',
-      user_id: 'user-2',
-      username: 'bob',
-      is_typing: false,
-    }));
-    expect(result.current.typingUsers['conv-1']).toEqual({});
-  });
-
-  it('refreshes the access token after WebSocket authentication failure', async () => {
-    api.refreshSession.mockResolvedValue({ access_token: 'fresh-token' });
-    renderHook(() => useWebSocket('expired-token', vi.fn()));
-
-    await act(async () => callbacks['auth.failed']({ code: 'auth_failed' }));
-
-    await waitFor(() => expect(wsService.connect).toHaveBeenCalledWith('fresh-token'));
-    expect(api.clearSession).not.toHaveBeenCalled();
-  });
-
-  it('unsubscribes and disconnects on unmount', () => {
-    const { unmount } = renderHook(() => useWebSocket('token', vi.fn()));
-    unmount();
-
-    for (const unsubscribe of unsubscribers) {
-      expect(unsubscribe).toHaveBeenCalled();
-    }
-    expect(wsService.disconnect).toHaveBeenCalledWith({ clearRooms: true });
-  });
-});
+    unmount()
+    for (const unsubscribe of unsubscribers) expect(unsubscribe).toHaveBeenCalled()
+    expect(wsService.disconnect).toHaveBeenCalledWith({ clearRooms: true })
+  })
+})

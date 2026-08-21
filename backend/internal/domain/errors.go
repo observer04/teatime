@@ -21,6 +21,13 @@ var (
 	ErrMessageNotFound = errors.New("message not found")
 	ErrEmptyMessage    = errors.New("message cannot be empty")
 
+	// Device / E2EE errors
+	ErrDeviceNotFound    = errors.New("device not found")
+	ErrDeviceOwnership   = errors.New("device belongs to another user")
+	ErrDeviceRevoked     = errors.New("device has been revoked")
+	ErrDeviceKeyMismatch = errors.New("device key fingerprint does not match")
+	ErrDeviceLimit       = errors.New("active device limit reached")
+
 	// Block errors
 	ErrUserBlocked = errors.New("user has blocked you")
 	ErrSelfBlock   = errors.New("cannot block yourself")

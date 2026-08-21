@@ -4,7 +4,7 @@ import { GlassChatSidebar } from './GlassChatSidebar';
 import { GlassChatHeader } from './GlassChatHeader';
 import { GlassChatMessages } from './GlassChatMessages';
 import { GlassMessageInput } from './GlassMessageInput';
-// Lazy load modals to break circular dependencies and improve initial load
+
 const NewGroupModal = React.lazy(() => import('./NewGroupModal'));
 const NewChatModal = React.lazy(() => import('./NewChatModal'));
 const StarredMessagesModal = React.lazy(() => import('./StarredMessagesModal'));
@@ -13,12 +13,12 @@ const MembersPanel = React.lazy(() => import('./MembersPanel'));
 const VideoCallModal = React.lazy(() => import('./VideoCallModal'));
 const IncomingCallModal = React.lazy(() => import('./IncomingCallModal'));
 const ProfileModal = React.lazy(() => import('./ProfileModal'));
+
 import { CallsTab } from './CallsTab';
 import api from '../services/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useWebRTC } from '../hooks/useWebRTC';
 
-// Custom hook for detecting mobile viewport
 function useIsMobile(breakpoint = 768) {
   const [isMobile, setIsMobile] = React.useState(window.innerWidth < breakpoint);
 
@@ -31,8 +31,20 @@ function useIsMobile(breakpoint = 768) {
   return isMobile;
 }
 
+function mergeMessageCollections(history, realtime) {
+  const byKey = new Map();
+  for (const message of [...history, ...realtime]) {
+    const key = message.id || message.client_message_id || message.temp_id;
+    if (!key) continue;
+    byKey.set(key, { ...(byKey.get(key) || {}), ...message });
+  }
+  return [...byKey.values()].sort((left, right) => (
+    new Date(left.created_at || 0).getTime() - new Date(right.created_at || 0).getTime()
+  ));
+}
+
 export default function GlassmorphismChatLayout({ user, token, onLogout }) {
-  const [activeTab, setActiveTab] = React.useState("chats");
+  const [activeTab, setActiveTab] = React.useState('chats');
   const [conversations, setConversations] = React.useState([]);
   const [currentConversation, setCurrentConversation] = React.useState(null);
   const [_loading, setLoading] = React.useState(true);
@@ -46,31 +58,26 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
   const [showMobileChat, setShowMobileChat] = React.useState(false);
   const [showProfileModal, setShowProfileModal] = React.useState(false);
   const [currentUser, setCurrentUser] = React.useState(user);
-  
+  const [encryptionInfo, setEncryptionInfo] = React.useState(null);
+
   const isMobile = useIsMobile();
 
-  // Handle incoming messages for unread counts
   const handleIncomingMessage = React.useCallback((message) => {
-    setConversations(prev => {
-      return prev.map(conv => {
-        if (conv.id === message.conversation_id) {
-          const isCurrentChat = currentConversation && currentConversation.id === message.conversation_id;
-          
-          if (isCurrentChat) {
-            // Mark as read immediately if chat is open
-            api.markConversationRead(message.conversation_id, message.id).catch(console.error);
-          }
+    setConversations((previous) => previous.map((conversation) => {
+      if (conversation.id !== message.conversation_id) return conversation;
 
-          return {
-            ...conv,
-            last_message: message,
-            unread_count: isCurrentChat ? 0 : (conv.unread_count || 0) + 1,
-            updated_at: message.created_at
-          };
-        }
-        return conv;
-      });
-    });
+      const isCurrentChat = currentConversation?.id === message.conversation_id;
+      if (isCurrentChat) {
+        api.markConversationRead(message.conversation_id, message.id).catch(console.error);
+      }
+
+      return {
+        ...conversation,
+        last_message: message,
+        unread_count: isCurrentChat ? 0 : (conversation.unread_count || 0) + 1,
+        updated_at: message.created_at,
+      };
+    }));
   }, [currentConversation]);
 
   const {
@@ -78,10 +85,14 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     messages,
     setMessages,
     sendMessage,
+    decryptMessages,
+    prepareEncryptedAttachment,
+    getSecurityInfo,
+    encryptionReady,
+    encryptionError,
     joinRoom,
-  } = useWebSocket(token, handleIncomingMessage);
+  } = useWebSocket(token, handleIncomingMessage, user);
 
-  // WebRTC video call hook
   const {
     isInCall,
     callState,
@@ -97,97 +108,126 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     toggleMute,
     toggleVideo,
     acceptCall,
-    declineCall
+    declineCall,
   } = useWebRTC(user.id);
 
   const [showVideoCall, setShowVideoCall] = React.useState(false);
 
-  // Show alert when WebRTC error occurs
   React.useEffect(() => {
-    if (webrtcError) {
-      alert(`Call Error: ${webrtcError}`);
-    }
+    if (webrtcError) alert(`Call Error: ${webrtcError}`);
   }, [webrtcError]);
 
-  // Sync modal state with call state
   React.useEffect(() => {
     if ((callState === 'idle' || callState === 'ended') && showVideoCall) {
       setShowVideoCall(false);
     }
   }, [callState, showVideoCall]);
 
-  React.useEffect(() => {
-    loadConversations();
-  }, []);
+  const hydrateConversationPreviews = React.useCallback(async (items) => Promise.all(
+    (items || []).map(async (conversation) => {
+      if (!conversation.last_message) return conversation;
+      const [lastMessage] = await decryptMessages([conversation.last_message]);
+      return { ...conversation, last_message: lastMessage };
+    }),
+  ), [decryptMessages]);
 
-  const loadConversations = async () => {
+  const loadConversations = React.useCallback(async () => {
     try {
       const data = await api.getConversations();
-      setConversations(data.conversations || []);
+      setConversations(await hydrateConversationPreviews(data.conversations || []));
     } catch (error) {
       console.error('Failed to load conversations:', error);
     } finally {
       setLoading(false);
     }
-  };
+  }, [hydrateConversationPreviews]);
+
+  React.useEffect(() => {
+    void loadConversations();
+  }, [loadConversations]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+
+    const loadEncryptionInfo = async () => {
+      if (!currentConversation || currentConversation.type !== 'dm') {
+        setEncryptionInfo(null);
+        return;
+      }
+      if (encryptionError) {
+        setEncryptionInfo({ enabled: false, error: encryptionError.message || 'Encryption unavailable' });
+        return;
+      }
+      if (!encryptionReady) {
+        setEncryptionInfo({ enabled: false, loading: true });
+        return;
+      }
+
+      const peerID = currentConversation.other_user?.id;
+      if (!peerID) {
+        setEncryptionInfo({ enabled: false, error: 'Recipient identity unavailable' });
+        return;
+      }
+
+      try {
+        const info = await getSecurityInfo(peerID);
+        if (!cancelled) setEncryptionInfo(info);
+      } catch (error) {
+        if (!cancelled) setEncryptionInfo({ enabled: false, error: error.message });
+      }
+    };
+
+    void loadEncryptionInfo();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentConversation, encryptionError, encryptionReady, getSecurityInfo]);
 
   const handleChatSelect = async (chatId) => {
-    const conversation = conversations.find(c => c.id === chatId);
-    if (conversation) {
-      setCurrentConversation(conversation);
-      
-      // Clear unread count locally
-      setConversations(prev => prev.map(c => 
-        c.id === chatId ? { ...c, unread_count: 0 } : c
-      ));
+    const conversation = conversations.find((item) => item.id === chatId)
+      || archivedConversations.find((item) => item.id === chatId);
+    if (!conversation) return;
 
-      // Mark as read on backend
-      api.markConversationRead(chatId).catch(console.error);
+    setCurrentConversation(conversation);
+    setConversations((previous) => previous.map((item) => (
+      item.id === chatId ? { ...item, unread_count: 0 } : item
+    )));
+    api.markConversationRead(chatId).catch(console.error);
+    joinRoom(conversation.id);
+    if (isMobile) setShowMobileChat(true);
 
-      joinRoom(conversation.id);
-      
-      // Show chat on mobile
-      if (isMobile) {
-        setShowMobileChat(true);
-      }
-      
-      try {
-        const data = await api.getMessages(conversation.id);
-        // Reverse messages so oldest are first (API returns DESC order)
-        const orderedMessages = (data.messages || []).reverse();
-        setMessages(prev => ({
-          ...prev,
-          [conversation.id]: orderedMessages
-        }));
-      } catch (error) {
-        console.error('Failed to load messages:', error);
-      }
+    try {
+      const data = await api.getMessages(conversation.id);
+      const decryptedHistory = await decryptMessages((data.messages || []).reverse());
+      setMessages((previous) => ({
+        ...previous,
+        [conversation.id]: mergeMessageCollections(
+          decryptedHistory,
+          previous[conversation.id] || [],
+        ),
+      }));
+    } catch (error) {
+      console.error('Failed to load messages:', error);
     }
   };
 
-  const handleSendMessage = async (content, attachmentId = null) => {
+  const handleSendMessage = async (content, attachmentId = null, encryptedAttachment = null) => {
     if (!currentConversation) return;
-    
+
     try {
-      await sendMessage(currentConversation.id, content, attachmentId);
+      await sendMessage(currentConversation.id, content, attachmentId, encryptedAttachment);
     } catch (error) {
       console.error('Failed to send message:', error);
+      throw error;
     }
   };
 
-  const handleNewGroup = () => {
-    setShowNewGroupModal(true);
-  };
-
-  const handleNewChat = () => {
-    setShowNewChatModal(true);
-  };
+  const handleNewGroup = () => setShowNewGroupModal(true);
+  const handleNewChat = () => setShowNewChatModal(true);
 
   const handleChatStarted = (conversation) => {
-    // Check if conversation already exists in list
-    const existing = conversations.find(c => c.id === conversation.id);
-    if (!existing) {
-      setConversations(prev => [conversation, ...prev]);
+    if (!conversations.some((item) => item.id === conversation.id)) {
+      setConversations((previous) => [conversation, ...previous]);
     }
     setCurrentConversation(conversation);
     joinRoom(conversation.id);
@@ -195,91 +235,74 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
   };
 
   const handleGroupCreated = (conversation) => {
-    setConversations(prev => [conversation, ...prev]);
+    setConversations((previous) => [conversation, ...previous]);
     setCurrentConversation(conversation);
     joinRoom(conversation.id);
     setShowNewGroupModal(false);
   };
 
   const handleStarredMessageClick = (message) => {
-    // Navigate to the conversation containing this message
-    const conv = conversations.find(c => c.id === message.conversation_id);
-    if (conv) {
-      handleChatSelect(conv.id);
-    }
+    const conversation = conversations.find((item) => item.id === message.conversation_id);
+    if (conversation) void handleChatSelect(conversation.id);
     setShowStarredModal(false);
   };
 
   const handleSearchMessageClick = (message) => {
-    // Navigate to the conversation containing this message
-    const conv = conversations.find(c => c.id === message.conversation_id);
-    if (conv) {
-      handleChatSelect(conv.id);
-    }
+    const conversation = conversations.find((item) => item.id === message.conversation_id);
+    if (conversation) void handleChatSelect(conversation.id);
     setShowSearchModal(false);
   };
 
   const handleMarkAllRead = async () => {
     try {
       await api.markAllConversationsRead();
-      // Refresh conversations to update unread counts
-      loadConversations();
+      await loadConversations();
     } catch (error) {
       console.error('Failed to mark all as read:', error);
     }
   };
 
-  // Load archived conversations
   const loadArchivedConversations = async () => {
     try {
       const data = await api.getArchivedConversations();
-      setArchivedConversations(data.conversations || []);
+      setArchivedConversations(await hydrateConversationPreviews(data.conversations || []));
     } catch (error) {
       console.error('Failed to load archived conversations:', error);
     }
   };
 
-  // Handle opening archived chats view
   const handleOpenArchived = async () => {
     await loadArchivedConversations();
     setShowArchivedChats(true);
   };
 
-  // Archive a conversation
   const handleArchiveConversation = async (conversationId) => {
     try {
       await api.archiveConversation(conversationId);
-      // Remove from active list, add to archived
-      const conv = conversations.find(c => c.id === conversationId);
-      if (conv) {
-        setConversations(prev => prev.filter(c => c.id !== conversationId));
-        setArchivedConversations(prev => [conv, ...prev]);
+      const conversation = conversations.find((item) => item.id === conversationId);
+      if (conversation) {
+        setConversations((previous) => previous.filter((item) => item.id !== conversationId));
+        setArchivedConversations((previous) => [conversation, ...previous]);
       }
-      // If currently viewing this chat, clear it
-      if (currentConversation?.id === conversationId) {
-        setCurrentConversation(null);
-      }
+      if (currentConversation?.id === conversationId) setCurrentConversation(null);
     } catch (error) {
       console.error('Failed to archive conversation:', error);
     }
   };
 
-  // Unarchive a conversation
   const handleUnarchiveConversation = async (conversationId) => {
     try {
       await api.unarchiveConversation(conversationId);
-      // Remove from archived list, add to active
-      const conv = archivedConversations.find(c => c.id === conversationId);
-      if (conv) {
-        setArchivedConversations(prev => prev.filter(c => c.id !== conversationId));
-        setConversations(prev => [conv, ...prev]);
+      const conversation = archivedConversations.find((item) => item.id === conversationId);
+      if (conversation) {
+        setArchivedConversations((previous) => previous.filter((item) => item.id !== conversationId));
+        setConversations((previous) => [conversation, ...previous]);
       }
     } catch (error) {
       console.error('Failed to unarchive conversation:', error);
     }
   };
 
-  // Start a video call in the current conversation
   const handleStartVideoCall = async () => {
     if (!currentConversation) return;
     try {
@@ -290,12 +313,11 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     }
   };
 
-  // Start an audio call in the current conversation
   const handleStartAudioCall = async () => {
     if (!currentConversation) return;
     try {
-      await joinCall(currentConversation.id, false); // false = audio only
-      setShowVideoCall(true); // Reuse the same modal, video will be off by default
+      await joinCall(currentConversation.id, false);
+      setShowVideoCall(true);
     } catch (error) {
       console.error('Failed to start audio call:', error);
     }
@@ -306,58 +328,95 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     setShowVideoCall(false);
   };
 
-  // Get messages for current conversation
-  const currentMessages = currentConversation?.id 
+  const handleEncryptionInfo = async () => {
+    if (!currentConversation?.other_user?.id) return;
+    try {
+      const info = await getSecurityInfo(currentConversation.other_user.id);
+      setEncryptionInfo(info);
+      const peerFingerprints = info.peerDevices.length > 0
+        ? info.peerDevices.map((device) => `${device.name}\n${device.fingerprint.match(/.{1,4}/g)?.join(' ')}`).join('\n\n')
+        : 'No linked encrypted devices';
+      alert([
+        `${info.protocol}`,
+        '',
+        'Your device fingerprint:',
+        info.localFingerprint.match(/.{1,4}/g)?.join(' '),
+        '',
+        'Contact devices:',
+        peerFingerprints,
+        '',
+        'These keys are trusted on first use. Manual QR verification is not implemented yet.',
+      ].join('\n'));
+    } catch (error) {
+      alert(error.message || 'Encryption information is unavailable.');
+    }
+  };
+
+  const currentMessages = currentConversation?.id
     ? (messages[currentConversation.id] || [])
     : [];
 
-  // Transform messages for GlassChatMessages component
-  const transformedMessages = currentMessages.map(msg => ({
-    id: msg.id,
-    sender: {
-      id: msg.user_id || msg.sender_id,
-      name: msg.username || msg.sender?.username || 'Unknown',
-      avatar: msg.avatar_url
-    },
-    content: msg.body_text || msg.content,
-    timestamp: new Date(msg.created_at),
-    isOwn: (msg.user_id || msg.sender_id) === user.id,
-    receiptStatus: msg.receipt_status || 'sent', // "sent", "delivered", "read"
-    attachment: msg.attachment ? {
-      id: msg.attachment.id,
-      mime_type: msg.attachment.mime_type,
-      filename: msg.attachment.filename,
-      size_bytes: msg.attachment.size_bytes
-    } : null
-  }));
+  const transformedMessages = currentMessages.map((message) => {
+    const encryptedAttachment = message.e2ee_attachment;
+    return {
+      id: message.id,
+      clientMessageId: message.client_message_id,
+      sender: {
+        id: message.user_id || message.sender_id,
+        name: message.username || message.sender?.username || 'Unknown',
+        avatar: message.avatar_url,
+      },
+      content: message.body_text || message.content,
+      timestamp: new Date(message.created_at),
+      isOwn: (message.user_id || message.sender_id) === user.id,
+      receiptStatus: message.receipt_status || 'sent',
+      isEncrypted: Boolean(message.is_encrypted),
+      encryptionVerified: Boolean(message.encryption_verified),
+      attachment: message.attachment ? {
+        id: message.attachment.id,
+        mime_type: encryptedAttachment?.mime_type || message.attachment.mime_type,
+        filename: encryptedAttachment?.filename || message.attachment.filename,
+        size_bytes: encryptedAttachment?.size_bytes || message.attachment.size_bytes,
+        encrypted_media: encryptedAttachment || null,
+      } : null,
+    };
+  });
 
-  const currentChat = currentConversation 
+  const currentChat = currentConversation
     ? {
-        name: currentConversation.type === 'group' 
-          ? currentConversation.title 
-          : (currentConversation.other_user?.username || 'Unknown'),
-        status: null, // Don't show misleading online status - we don't track real presence yet
-        avatar: currentConversation.type === 'group' 
-          ? currentConversation.avatar_url 
+        name: currentConversation.type === 'group'
+          ? currentConversation.title
+          : (currentConversation.other_user?.display_name || currentConversation.other_user?.username || 'Unknown'),
+        status: null,
+        avatar: currentConversation.type === 'group'
+          ? currentConversation.avatar_url
           : currentConversation.other_user?.avatar_url,
         isChannel: currentConversation.type === 'group',
-        memberCount: currentConversation.member_count
+        memberCount: currentConversation.member_count,
       }
     : null;
 
-  const handleMobileBack = () => {
-    setShowMobileChat(false);
-  };
+  const handleMobileBack = () => setShowMobileChat(false);
+  const isEncryptedDM = currentConversation?.type === 'dm';
+  const encryptedComposerReady = !isEncryptedDM || (encryptionReady && encryptionInfo?.enabled);
+  const composerDisabledReason = !isConnected
+    ? 'Connecting to TeaTime…'
+    : isEncryptedDM && encryptionError
+      ? (encryptionError.message || 'Encrypted messaging is unavailable on this device')
+      : isEncryptedDM && !encryptionReady
+        ? 'Preparing this device for encrypted messaging…'
+        : isEncryptedDM && !encryptionInfo?.enabled
+          ? 'Waiting for this contact to link an encrypted TeaTime device'
+          : '';
 
   return (
     <div className="flex h-screen bg-background overflow-hidden">
-      {/* Left Icon Sidebar - Hidden on mobile when chat is open */}
       <div className={`${isMobile && showMobileChat ? 'hidden' : 'flex'}`}>
-        <IconSidebar 
-          activeTab={showArchivedChats ? 'archived' : activeTab} 
+        <IconSidebar
+          activeTab={showArchivedChats ? 'archived' : activeTab}
           onTabChange={(tab) => {
             if (tab === 'archived') {
-              handleOpenArchived();
+              void handleOpenArchived();
             } else {
               setShowArchivedChats(false);
               setActiveTab(tab);
@@ -370,25 +429,23 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
         />
       </div>
 
-      {/* Chat List Panel / Calls Tab - Hidden on mobile when chat is open */}
       <div className={`${isMobile && showMobileChat ? 'hidden' : 'flex'} ${isMobile ? 'flex-1' : ''}`}>
         {activeTab === 'calls' ? (
           <div className="w-80 border-r border-border">
             <CallsTab
               currentUserId={user.id}
               onStartCall={(conversationId, _callType) => {
-                // Find the conversation and start a call
-                const conv = conversations.find(c => c.id === conversationId);
-                if (conv) {
-                  setCurrentConversation(conv);
-                  handleStartVideoCall();
+                const conversation = conversations.find((item) => item.id === conversationId);
+                if (conversation) {
+                  setCurrentConversation(conversation);
+                  void handleStartVideoCall();
                 }
               }}
             />
           </div>
         ) : (
-          <GlassChatSidebar 
-            activeChat={currentConversation?.id || ''} 
+          <GlassChatSidebar
+            activeChat={currentConversation?.id || ''}
             onChatSelect={handleChatSelect}
             conversations={showArchivedChats ? archivedConversations : conversations}
             onLogout={onLogout}
@@ -404,34 +461,37 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
         )}
       </div>
 
-      {/* Main Chat Area - Full screen on mobile when chat is open */}
       <main className={`flex-1 flex flex-col min-w-0 ${isMobile && !showMobileChat ? 'hidden' : ''}`}>
         {currentChat ? (
           <>
-            <GlassChatHeader 
-              {...currentChat} 
+            <GlassChatHeader
+              {...currentChat}
               onSearch={() => setShowSearchModal(true)}
               onBack={isMobile ? handleMobileBack : undefined}
               onMembersClick={() => setShowMembersPanel(true)}
               onVideoCall={handleStartVideoCall}
               onAudioCall={handleStartAudioCall}
+              encryptionInfo={isEncryptedDM ? encryptionInfo : null}
+              onEncryptionInfo={handleEncryptionInfo}
             />
-            <GlassChatMessages 
+            <GlassChatMessages
               messages={transformedMessages}
-              onMessageDeleted={(msg) => {
-                // Remove deleted message from local state
+              onMessageDeleted={(message) => {
                 if (currentConversation) {
-                  setMessages(prev => ({
-                    ...prev,
-                    [currentConversation.id]: (prev[currentConversation.id] || []).filter(m => m.id !== msg.id)
+                  setMessages((previous) => ({
+                    ...previous,
+                    [currentConversation.id]: (previous[currentConversation.id] || []).filter((item) => item.id !== message.id),
                   }));
                 }
               }}
             />
-            <GlassMessageInput 
+            <GlassMessageInput
               conversationId={currentConversation.id}
-              onSend={handleSendMessage} 
-              disabled={!isConnected} 
+              onSend={handleSendMessage}
+              disabled={!isConnected || !encryptedComposerReady}
+              prepareAttachment={isEncryptedDM ? prepareEncryptedAttachment : null}
+              encrypted={isEncryptedDM && encryptedComposerReady}
+              disabledReason={composerDisabledReason}
             />
           </>
         ) : (
@@ -445,8 +505,6 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
         )}
       </main>
 
-      {/* Modals */}
-      {/* Modals - Conditionally rendered to prevent early loading */}
       <React.Suspense fallback={null}>
         {showNewGroupModal && (
           <NewGroupModal
@@ -478,6 +536,7 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             isOpen={showSearchModal}
             onClose={() => setShowSearchModal(false)}
             conversationId={currentConversation?.id}
+            localMessages={currentConversation?.type === 'dm' ? currentMessages : null}
             onMessageClick={handleSearchMessageClick}
           />
         )}
@@ -488,35 +547,29 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             onClose={() => setShowMembersPanel(false)}
             conversation={currentConversation}
             currentUserId={user.id}
-            onMemberAdded={(_member) => {
-              // Update member count in current conversation
+            onMemberAdded={() => {
               if (currentConversation) {
-                setCurrentConversation(prev => ({
-                  ...prev,
-                  member_count: (prev.member_count || 0) + 1
+                setCurrentConversation((previous) => ({
+                  ...previous,
+                  member_count: (previous.member_count || 0) + 1,
                 }));
               }
             }}
             onMemberRemoved={(member) => {
               if (member.left) {
-                // User left the group - navigate away
                 setCurrentConversation(null);
                 setShowMobileChat(false);
-                loadConversations();
-              } else {
-                // Someone was removed - update count
-                if (currentConversation) {
-                  setCurrentConversation(prev => ({
-                    ...prev,
-                    member_count: Math.max((prev.member_count || 1) - 1, 1)
-                  }));
-                }
+                void loadConversations();
+              } else if (currentConversation) {
+                setCurrentConversation((previous) => ({
+                  ...previous,
+                  member_count: Math.max((previous.member_count || 1) - 1, 1),
+                }));
               }
             }}
           />
         )}
 
-        {/* Video Call Modal - keep mounted if in call for state preservation, but lazy load */}
         {(showVideoCall || isInCall) && (
           <VideoCallModal
             isOpen={showVideoCall || isInCall}
@@ -534,7 +587,6 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
           />
         )}
 
-        {/* Incoming Call Modal */}
         {!!incomingCall && (
           <IncomingCallModal
             isOpen={!!incomingCall}
@@ -545,18 +597,15 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             onAccept={async (withVideo) => {
               try {
                 await acceptCall(withVideo);
-                // Only show video call UI if accept succeeded
                 setShowVideoCall(true);
-              } catch (err) {
-                console.error('Failed to accept call:', err);
-                // Error is already set in useWebRTC hook, just log here
+              } catch (error) {
+                console.error('Failed to accept call:', error);
               }
             }}
             onDecline={declineCall}
           />
         )}
 
-        {/* Profile Modal */}
         {showProfileModal && (
           <ProfileModal
             isOpen={showProfileModal}
@@ -565,15 +614,14 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             onLogout={onLogout}
             onProfileUpdated={async () => {
               try {
-                const updated = await api.getMe();
-                setCurrentUser(updated);
-              } catch (err) {
-                console.error('Failed to refresh user:', err);
+                setCurrentUser(await api.getMe());
+              } catch (error) {
+                console.error('Failed to refresh user:', error);
               }
             }}
           />
         )}
       </React.Suspense>
     </div>
-  )
+  );
 }

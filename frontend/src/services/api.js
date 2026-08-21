@@ -6,8 +6,6 @@ function resolveApiBase() {
   }
 
   if (!RAW_API_BASE) {
-    // Vite development server talks to the Go server directly. Production is
-    // served behind Caddy, where the API lives at /api on the same origin.
     if (window.location.port === '5173') {
       return `${window.location.protocol}//${window.location.hostname}:8080`;
     }
@@ -19,8 +17,6 @@ function resolveApiBase() {
     const configuredForLocalhost = ['localhost', '127.0.0.1', '0.0.0.0'].includes(resolved.hostname);
     const browserIsRemote = !['localhost', '127.0.0.1'].includes(window.location.hostname);
 
-    // Preserve LAN/mobile development support without hard-coding an obsolete
-    // production hostname into the client bundle.
     if (configuredForLocalhost && browserIsRemote) {
       resolved.hostname = window.location.hostname;
     }
@@ -115,8 +111,6 @@ class ApiService {
         this.setSession(data.access_token, data.user);
         return data;
       } catch (error) {
-        // A temporary network failure must not destroy a valid refresh-token
-        // session. Callers can retry when connectivity returns.
         throw error;
       }
     })().finally(() => {
@@ -209,8 +203,36 @@ class ApiService {
     return this.request('/users/me', { method: 'DELETE' });
   }
 
+  // E2EE device directory
+  async registerDevice(device) {
+    return this.request('/devices', {
+      method: 'POST',
+      body: JSON.stringify(device),
+    });
+  }
+
+  async getMyDevices() {
+    return this.request('/devices');
+  }
+
+  async getUserDevices(userId) {
+    return this.request(`/users/${encodeURIComponent(userId)}/devices`);
+  }
+
+  async getDevice(deviceId) {
+    return this.request(`/devices/${encodeURIComponent(deviceId)}`);
+  }
+
+  async revokeDevice(deviceId) {
+    return this.request(`/devices/${encodeURIComponent(deviceId)}`, { method: 'DELETE' });
+  }
+
   async getConversations() {
     return this.request('/conversations');
+  }
+
+  async getConversation(conversationId) {
+    return this.request(`/conversations/${conversationId}`);
   }
 
   async createConversation(type, memberIds, title = null) {
