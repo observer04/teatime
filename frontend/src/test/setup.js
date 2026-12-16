@@ -27,7 +27,10 @@ for (const method of ['arrayBuffer', 'text']) {
     Blob.prototype[method] = function read() {
       return new Promise((resolve, reject) => {
         const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
+        // Node 20 WebCrypto rejects jsdom-realm ArrayBuffers; a Buffer is accepted.
+        reader.onload = () => resolve(
+          method === 'text' ? reader.result : globalThis.Buffer.from(reader.result),
+        );
         reader.onerror = () => reject(reader.error);
         if (method === 'text') reader.readAsText(this);
         else reader.readAsArrayBuffer(this);
