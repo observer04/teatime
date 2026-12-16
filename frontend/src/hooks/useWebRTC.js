@@ -2,6 +2,8 @@ import React from 'react';
 import wsService from '../services/websocket';
 import { attachPeerDiagnostics, sendCallDiag, describeError } from '../services/callDiag';
 import { createScreenShare, isScreenShareSupported } from '../services/screenShare';
+import { watchStreamEnd } from './streamWatch';
+import { LOCAL_LEVEL_KEY } from '../components/call/names';
 
 // ICE configuration will be received from server
 const DEFAULT_ICE_CONFIG = {
@@ -84,6 +86,10 @@ export function useWebRTC(userId) {
   const [callState, setCallState] = React.useState('idle'); // idle, connecting, connected, reconnecting
   const [isScreenSharing, setIsScreenSharing] = React.useState(false);
   const [screenStream, setScreenStream] = React.useState(null);
+  // When our share started (ms), so the UI can tell which of several sharers is the most recent.
+  const [screenSharingSince, setScreenSharingSince] = React.useState(null);
+  // The last participant to leave, for the "<name> left" notice.
+  const [lastLeft, setLastLeft] = React.useState(null);
   
   // Incoming call state
   const [incomingCall, setIncomingCall] = React.useState(null); // { callId, conversationId, caller, callType, isGroup, conversationName }
@@ -137,6 +143,12 @@ export function useWebRTC(userId) {
   // SFU: Single peer connection to server
   const sfuConnection = React.useRef(null);
   const sfuPendingCandidates = React.useRef([]);
+  // sfu.tracks can arrive before the matching ontrack, so keep what it told us.
+  const sfuTrackInfo = React.useRef(new Map());
+  // Streams whose end-of-life listeners are already attached, and how to detach them.
+  const streamWatchers = React.useRef(new Map());
+  const remoteStreamsRef = React.useRef({});
+  React.useEffect(() => { remoteStreamsRef.current = remoteStreams; }, [remoteStreams]);
 
   // Screen sharing swaps the outgoing video track with replaceTrack; the controller serializes
   // start/stop and reads everything it needs through refs so it can be created once.
@@ -160,6 +172,7 @@ export function useWebRTC(userId) {
         isScreenSharingRef.current = active;
         setIsScreenSharing(active);
         setScreenStream(stream || null);
+        setScreenSharingSince(active ? Date.now() : null);
         // Leaving already told the room; a mute update after call.leave would be rejected.
         if (reason !== 'leave') announceScreenSharing(callRoomIdRef.current, active);
       },
@@ -170,6 +183,24 @@ export function useWebRTC(userId) {
   const outgoingTrack = (track) => (
     track.kind === 'video' && screenTrackRef.current ? screenTrackRef.current : track
   );
+
+  // Drop a remote stream's tile once it has no live track left (leave, track removed or ended).
+  const watchRemoteStream = React.useCallback((stream) => {
+    if (!stream || streamWatchers.current.has(stream)) return;
+    const stop = watchStreamEnd(stream, () => {
+      streamWatchers.current.delete(stream);
+      setRemoteStreams(prev => {
+        const next = {};
+        let changed = false;
+        for (const [key, entry] of Object.entries(prev)) {
+          if (entry.stream === stream) changed = true;
+          else next[key] = entry;
+        }
+        return changed ? next : prev;
+      });
+    });
+    streamWatchers.current.set(stream, stop);
+  }, []);
 
   // Clean up peer connection (P2P mode)
   const closePeerConnection = React.useCallback((peerId) => {
@@ -198,6 +229,9 @@ export function useWebRTC(userId) {
       sfuConnection.current = null;
     }
     sfuPendingCandidates.current = [];
+    sfuTrackInfo.current.clear();
+    streamWatchers.current.forEach((stop) => stop());
+    streamWatchers.current.clear();
     setRemoteStreams({});
   }, []);
 
@@ -242,12 +276,19 @@ export function useWebRTC(userId) {
       if (!stream) return;
       
       const streamId = stream.id;
-      
+      watchRemoteStream(stream);
+
+      // sfu.tracks may already have told us who owns this stream.
+      const known = sfuTrackInfo.current.get(`stream:${streamId}`)
+        || sfuTrackInfo.current.get(`track:${event.track.id}`);
+
       setRemoteStreams(prev => {
         // Check if we already have this stream
-        const existing = Object.values(prev).find(v => v.stream?.id === streamId);
-        if (existing) {
-          return prev;
+        const existingKey = Object.keys(prev).find(k => prev[k].stream?.id === streamId);
+        if (existingKey) {
+          // Another track (e.g. the video after the audio) joined a stream we already show; hand
+          // the UI a new entry so it re-reads the stream's tracks.
+          return { ...prev, [existingKey]: { ...prev[existingKey] } };
         }
         
         // For SFU, we store streams by stream ID until we get track info
@@ -255,7 +296,8 @@ export function useWebRTC(userId) {
           ...prev,
           [streamId]: {
             stream,
-            username: 'Participant' // Will be updated when we get sfu.tracks
+            username: known?.username || 'Participant', // Updated when sfu.tracks arrives
+            ...(known ? { userId: known.userId } : {})
           }
         };
       });
@@ -302,7 +344,7 @@ export function useWebRTC(userId) {
     };
 
     return pc;
-  }, []);
+  }, [watchRemoteStream]);
 
   // Create a peer connection for a specific user
   // CRITICAL: Uses refs to avoid stale closure issues with localStream
@@ -386,9 +428,11 @@ export function useWebRTC(userId) {
         'streams:', event.streams.length);
       
       if (event.streams && event.streams[0]) {
+        watchRemoteStream(event.streams[0]);
         setRemoteStreams(prev => ({
           ...prev,
           [peerId]: {
+            ...prev[peerId],
             stream: event.streams[0],
             username: peerName
           }
@@ -399,6 +443,12 @@ export function useWebRTC(userId) {
     // Handle connection state changes
     pc.onconnectionstatechange = () => {
       console.log('Connection state for', peerId, ':', pc.connectionState);
+      // Lets the UI dim a tile whose connection is not (or no longer) up.
+      setRemoteStreams(prev => (
+        prev[peerId] && prev[peerId].connectionState !== pc.connectionState
+          ? { ...prev, [peerId]: { ...prev[peerId], connectionState: pc.connectionState } }
+          : prev
+      ));
       if (pc.connectionState === 'connected') {
         console.log('✅ Peer connection established with:', peerId);
       } else if (pc.connectionState === 'failed') {
@@ -478,7 +528,7 @@ export function useWebRTC(userId) {
     }
 
     return pc;
-  }, [localStream]); // Only depend on localStream for re-creation logging, actual values come from refs
+  }, [localStream, watchRemoteStream]); // Only depend on localStream for re-creation logging, actual values come from refs
 
   // Track cleanup timers to prevent race conditions
   const cleanupTimersRef = React.useRef({
@@ -654,6 +704,7 @@ export function useWebRTC(userId) {
       await new Promise(resolve => setTimeout(resolve, 750));
 
       setCallState('connecting');
+      setLastLeft(null);
       setError(null);
       
       // Get local media first with fallback - this must succeed before we join
@@ -718,6 +769,10 @@ export function useWebRTC(userId) {
         closePeerConnection(peerId);
       });
     }
+
+    streamWatchers.current.forEach((stop) => stop());
+    streamWatchers.current.clear();
+    sfuTrackInfo.current.clear();
 
     // Reset all tracking refs
     hasEverHadParticipants.current = false;
@@ -968,7 +1023,10 @@ export function useWebRTC(userId) {
                       ...p,
                       isMuted: payload.kind === 'audio' ? payload.muted : p.isMuted,
                       isVideoOff: payload.kind === 'video' ? payload.muted : p.isVideoOff,
-                      isScreenSharing: payload.kind === 'screen' ? Boolean(payload.screen_sharing) : p.isScreenSharing
+                      isScreenSharing: payload.kind === 'screen' ? Boolean(payload.screen_sharing) : p.isScreenSharing,
+                      screenSharingSince: payload.kind === 'screen'
+                        ? (payload.screen_sharing ? (p.isScreenSharing ? p.screenSharingSince : Date.now()) : null)
+                        : p.screenSharingSince
                   };
               }
               return p;
@@ -1024,36 +1082,21 @@ export function useWebRTC(userId) {
     const handleParticipantLeft = (payload) => {
       console.log('Participant left:', payload);
       
+      const leaverName = payload.username
+        || participants.find(p => p.user_id === payload.user_id)?.username
+        || remoteStreamsRef.current[payload.user_id]?.username
+        || null;
+      if (payload.user_id && payload.user_id !== userId) {
+        setLastLeft({ userId: payload.user_id, username: leaverName, at: Date.now() });
+      }
+
       if (callMode === 'sfu') {
-        // In SFU mode, finding the stream by user_id and removing it
+        // SFU mode: drop every stream the leaver owns. The server also removes the tracks and
+        // renegotiates, and watchRemoteStream drops a stream that ends, so this is the quick path.
         setRemoteStreams(prev => {
-          const next = { ...prev };
-          // Try to find by userId (set by sfu.tracks handler)
-          let streamIdToRemove = Object.keys(next).find(
-            key => next[key].userId === payload.user_id
-          );
-          
-          // Fallback: if sfu.tracks hasn't mapped this stream yet,
-          // check if there's an unmatched stream that's no longer active
-          if (!streamIdToRemove) {
-            // Remove any orphaned streams - streams whose userId doesn't match
-            // any remaining participant
-            const remainingUserIds = new Set(
-              participants
-                .filter(p => p.user_id !== payload.user_id)
-                .map(p => p.user_id)
-            );
-            for (const key of Object.keys(next)) {
-              if (next[key].userId && !remainingUserIds.has(next[key].userId)) {
-                streamIdToRemove = key;
-                break;
-              }
-            }
-          }
-          
-          if (streamIdToRemove) {
-            console.log('Removing SFU stream for user:', payload.user_id);
-            delete next[streamIdToRemove];
+          const next = {};
+          for (const [key, entry] of Object.entries(prev)) {
+            if (entry.userId !== payload.user_id) next[key] = entry;
           }
           return next;
         });
@@ -1457,7 +1500,12 @@ export function useWebRTC(userId) {
       
       const tracks = payload.tracks || [];
       const trackMap = new Map(); // TrackID -> UserInfo
-      tracks.forEach(t => trackMap.set(t.id, { userId: t.user_id, username: t.username }));
+      tracks.forEach(t => {
+        const info = { userId: t.user_id, username: t.username };
+        trackMap.set(t.id, info);
+        sfuTrackInfo.current.set(`track:${t.id}`, info);
+        if (t.stream_id) sfuTrackInfo.current.set(`stream:${t.stream_id}`, info);
+      });
       
       setRemoteStreams(prev => {
         const updated = { ...prev };
@@ -1470,7 +1518,7 @@ export function useWebRTC(userId) {
             if (!stream) continue;
             
             for (const track of stream.getTracks()) {
-                const info = trackMap.get(track.id);
+                const info = trackMap.get(track.id) || sfuTrackInfo.current.get(`stream:${stream.id}`);
                 if (info) {
                     // Match found! Map this stream to this user
                     if (updated[streamId].userId !== info.userId) {
@@ -1707,6 +1755,44 @@ export function useWebRTC(userId) {
     };
   }, []); // Empty dependency array = runs only on mount/unmount
 
+  // Audio levels (0..1) for the active-speaker highlight, keyed like remoteStreams; the local mic
+  // level is under LOCAL_LEVEL_KEY. Remote levels come from RTCRtpReceiver.getSynchronizationSources(),
+  // which works for P2P and the SFU alike without WebAudio; the local one from the sender's stats.
+  const getAudioLevels = React.useCallback(async () => {
+    const levels = {};
+    const sfuMode = callModeRef.current === 'sfu';
+    const connections = sfuMode
+      ? [[null, sfuConnection.current]]
+      : Array.from(peerConnections.current.entries());
+    for (const [peerId, pc] of connections) {
+      if (!pc || pc.connectionState === 'closed') continue;
+      for (const receiver of pc.getReceivers()) {
+        if (receiver.track?.kind !== 'audio' || typeof receiver.getSynchronizationSources !== 'function') continue;
+        const level = receiver.getSynchronizationSources()[0]?.audioLevel;
+        if (typeof level !== 'number') continue;
+        const key = sfuMode
+          ? Object.keys(remoteStreamsRef.current).find((k) => (
+            remoteStreamsRef.current[k].stream?.getAudioTracks().some((t) => t.id === receiver.track.id)
+          ))
+          : peerId;
+        if (key) levels[key] = Math.max(levels[key] || 0, level);
+      }
+    }
+    const [, firstPc] = connections.find(([, pc]) => pc && pc.connectionState !== 'closed') || [];
+    const audioSender = firstPc?.getSenders().find((sender) => sender.track?.kind === 'audio');
+    if (audioSender) {
+      try {
+        const report = await audioSender.getStats();
+        report.forEach((stat) => {
+          if (stat.type === 'media-source' && typeof stat.audioLevel === 'number') levels[LOCAL_LEVEL_KEY] = stat.audioLevel;
+        });
+      } catch {
+        // Stats are best effort; the highlight just stays off for the local tile.
+      }
+    }
+    return levels;
+  }, []);
+
   // Sharing swaps the video track, so it needs a camera track to swap (audio-only joins have none).
   const canScreenShare = isScreenShareSupported() && Boolean(localStream?.getVideoTracks().length);
 
@@ -1728,8 +1814,12 @@ export function useWebRTC(userId) {
     toggleVideo,
     isScreenSharing,
     screenStream,
+    screenSharingSince,
     canScreenShare,
     toggleScreenShare,
+    localUserId: userId,
+    lastLeft,
+    getAudioLevels,
     acceptCall,
     declineCall
   };

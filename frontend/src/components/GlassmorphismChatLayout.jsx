@@ -113,8 +113,12 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     toggleVideo,
     isScreenSharing,
     screenStream,
+    screenSharingSince,
     canScreenShare,
     toggleScreenShare,
+    localUserId,
+    lastLeft,
+    getAudioLevels,
     acceptCall,
     declineCall,
   } = useWebRTC(user.id);
@@ -674,8 +678,12 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             callState={callState}
             isScreenSharing={isScreenSharing}
             screenStream={screenStream}
+            screenSharingSince={screenSharingSince}
             canScreenShare={canScreenShare}
             onToggleScreenShare={toggleScreenShare}
+            localUserId={localUserId}
+            lastLeft={lastLeft}
+            getAudioLevels={getAudioLevels}
           />
         )}
 
