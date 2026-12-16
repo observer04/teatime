@@ -2,8 +2,11 @@ package webrtc
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
+	"net"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -264,4 +267,249 @@ func TestSFUParticipant_NegotiationState(t *testing.T) {
 	assert.False(t, p.isNegotiating)
 	assert.False(t, p.negotiationPending)
 	p.mu.Unlock()
+}
+
+// collectSFUSignals subscribes to a user's topic and returns the messages seen so far on demand.
+func collectSFUSignals(t *testing.T, ps pubsub.PubSub, userID uuid.UUID) chan *pubsub.Message {
+	t.Helper()
+	ch := make(chan *pubsub.Message, 64)
+	sub, err := ps.Subscribe(context.Background(), pubsub.Topics.User(userID.String()), func(_ context.Context, msg *pubsub.Message) {
+		ch <- msg
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sub.Unsubscribe() })
+	return ch
+}
+
+func gatherLocalCandidate(t *testing.T) *webrtc.ICECandidate {
+	t.Helper()
+	pc, err := webrtc.NewAPI().NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pc.Close() })
+
+	ch := make(chan *webrtc.ICECandidate, 1)
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			select {
+			case ch <- c:
+			default:
+			}
+		}
+	})
+	_, err = pc.CreateDataChannel("probe", nil)
+	require.NoError(t, err)
+	offer, err := pc.CreateOffer(nil)
+	require.NoError(t, err)
+	require.NoError(t, pc.SetLocalDescription(offer))
+
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(3 * time.Second):
+		t.Fatal("no ICE candidate gathered")
+		return nil
+	}
+}
+
+// TestSFUParticipant_CandidatesFlowAfterInitialOffer reproduces the production bug: the
+// initial offer is returned inside call.config (sendOffer is never called), and with the
+// old CurrentLocalDescription() gate no candidate was ever emitted.
+func TestSFUParticipant_CandidatesFlowAfterInitialOffer(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	sfuInst := NewSFU(&SFUConfig{}, ps, logger)
+	room := sfuInst.GetOrCreateRoom(uuid.New())
+
+	pc, err := webrtc.NewAPI().NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	defer func() { _ = pc.Close() }()
+
+	userID := uuid.New()
+	p := &SFUParticipant{
+		UserID: userID, Username: "u", pc: pc, room: room, sfu: sfuInst,
+		logger: logger, ctx: context.Background(), cancel: func() {},
+	}
+	signals := collectSFUSignals(t, ps, userID)
+	cand := gatherLocalCandidate(t)
+
+	// Candidate gathered before the offer is handed out is held back...
+	p.sendICECandidate(context.Background(), cand)
+	select {
+	case m := <-signals:
+		t.Fatalf("candidate emitted before the offer was released: %s", m.Type)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// ...the initial offer goes out in call.config and the join path releases the buffer...
+	p.releaseCandidates(context.Background())
+	select {
+	case m := <-signals:
+		assert.Equal(t, EventTypeSFUCandidate, m.Type)
+	case <-time.After(time.Second):
+		t.Fatal("buffered candidate was not flushed")
+	}
+
+	// ...and later candidates are emitted immediately, even though pc has no current local description.
+	assert.Nil(t, pc.CurrentLocalDescription())
+	p.sendICECandidate(context.Background(), cand)
+	select {
+	case m := <-signals:
+		assert.Equal(t, EventTypeSFUCandidate, m.Type)
+	case <-time.After(time.Second):
+		t.Fatal("candidate after release was not emitted")
+	}
+
+	p.mu.Lock()
+	assert.Empty(t, p.pendingCandidates)
+	p.mu.Unlock()
+}
+
+// TestSFUParticipant_HandleAnswerFlushesCandidates covers the safety net: an answer from the
+// client proves the offer was delivered, so anything still buffered must go out.
+func TestSFUParticipant_HandleAnswerFlushesCandidates(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	sfuInst := NewSFU(&SFUConfig{}, ps, logger)
+
+	userID := uuid.New()
+	signals := collectSFUSignals(t, ps, userID)
+
+	p, err := sfuInst.JoinRoom(context.Background(), uuid.New(), userID, "u")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = p.Close() })
+
+	offer, err := p.CreateOffer(context.Background())
+	require.NoError(t, err)
+
+	// Remote peer answers the offer.
+	me := &webrtc.MediaEngine{}
+	require.NoError(t, me.RegisterDefaultCodecs())
+	client, err := webrtc.NewAPI(webrtc.WithMediaEngine(me)).NewPeerConnection(webrtc.Configuration{})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offer}))
+	answer, err := client.CreateAnswer(nil)
+	require.NoError(t, err)
+	require.NoError(t, client.SetLocalDescription(answer))
+
+	// Wait for the server to have gathered at least one candidate into the buffer.
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return len(p.pendingCandidates) > 0
+	}, 5*time.Second, 20*time.Millisecond, "server never gathered a candidate")
+
+	require.NoError(t, p.HandleAnswer(context.Background(), answer.SDP))
+
+	select {
+	case m := <-signals:
+		assert.Equal(t, EventTypeSFUCandidate, m.Type)
+	case <-time.After(2 * time.Second):
+		t.Fatal("HandleAnswer did not flush buffered candidates")
+	}
+}
+
+func TestSFU_SettingEngine_NATAndMux(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	// Without configuration the SFU keeps pion defaults and its ICE servers.
+	plain := NewSFU(&SFUConfig{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:s:3478"}}}}, ps, logger)
+	require.NoError(t, plain.StartUDPMux())
+	assert.Len(t, plain.iceServers(), 1)
+	assert.Nil(t, plain.udpMux)
+
+	// A public IP + port means one shared UDP port and no STUN/relay gathering.
+	cfg := &SFUConfig{ICEServers: []webrtc.ICEServer{{URLs: []string{"stun:s:3478"}}}, PublicIP: "203.0.113.7", UDPPort: freeUDPPort(t)}
+	sfuInst := NewSFU(cfg, ps, logger)
+	require.NoError(t, sfuInst.StartUDPMux())
+	t.Cleanup(func() { _ = sfuInst.Close() })
+	require.NotNil(t, sfuInst.udpMux)
+	assert.Empty(t, sfuInst.iceServers())
+
+	// Starting twice is harmless.
+	require.NoError(t, sfuInst.StartUDPMux())
+
+	// A second SFU on the same port must fail loudly instead of silently using random ports.
+	clash := NewSFU(cfg, ps, logger)
+	assert.Error(t, clash.StartUDPMux())
+}
+
+// TestSFU_JoinRoom_AdvertisesPublicIPOnMuxPort checks the candidates the client really gets:
+// host candidates carry the configured public IP and the single shared UDP port.
+func TestSFU_JoinRoom_AdvertisesPublicIPOnMuxPort(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	port := freeUDPPort(t)
+	sfuInst := NewSFU(&SFUConfig{PublicIP: "203.0.113.7", UDPPort: port}, ps, logger)
+	require.NoError(t, sfuInst.StartUDPMux())
+	t.Cleanup(func() { _ = sfuInst.Close() })
+
+	var userIDs []uuid.UUID
+	var chans []chan *pubsub.Message
+	for i := 0; i < 2; i++ {
+		u := uuid.New()
+		userIDs = append(userIDs, u)
+		chans = append(chans, collectSFUSignals(t, ps, u))
+	}
+
+	roomID := uuid.New()
+	for i, u := range userIDs {
+		p, err := sfuInst.JoinRoom(context.Background(), roomID, u, "u")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = p.Close() })
+		_, err = p.CreateOffer(context.Background())
+		require.NoError(t, err)
+		p.releaseCandidates(context.Background())
+
+		select {
+		case m := <-chans[i]:
+			require.Equal(t, EventTypeSFUCandidate, m.Type)
+			var payload struct {
+				Candidate webrtc.ICECandidateInit `json:"candidate"`
+			}
+			require.NoError(t, json.Unmarshal(m.Payload, &payload))
+			assert.Contains(t, payload.Candidate.Candidate, "203.0.113.7")
+			assert.Contains(t, payload.Candidate.Candidate, " "+strconv.Itoa(port)+" ")
+		case <-time.After(5 * time.Second):
+			t.Fatal("no sfu.candidate emitted")
+		}
+	}
+}
+
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	require.NoError(t, err)
+	port := c.LocalAddr().(*net.UDPAddr).Port
+	require.NoError(t, c.Close())
+	return port
+}
+
+func TestSFU_JoinRoom_ReplacesStaleParticipant(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	sfuInst := NewSFU(&SFUConfig{}, ps, logger)
+
+	roomID, userID := uuid.New(), uuid.New()
+	first, err := sfuInst.JoinRoom(context.Background(), roomID, userID, "u")
+	require.NoError(t, err)
+	second, err := sfuInst.JoinRoom(context.Background(), roomID, userID, "u")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = second.Close() })
+
+	room := sfuInst.GetRoom(roomID)
+	require.NotNil(t, room)
+	assert.Equal(t, 1, room.ParticipantCount())
+	assert.Same(t, second, room.GetParticipant(userID))
+	assert.Equal(t, webrtc.PeerConnectionStateClosed, first.pc.ConnectionState(), "old peer connection must be closed")
+
+	// The old connection's close callback must not evict its successor.
+	time.Sleep(100 * time.Millisecond)
+	assert.Same(t, second, room.GetParticipant(userID))
 }

@@ -163,8 +163,10 @@ All configuration is supplied via environment variables. Copy the `docker-compos
 | `REDIS_URL`            | `redis://redis:6379`                  | Redis connection URL (required when using Redis) |
 | `ICE_STUN_URLS`        | `stun:stun.l.google.com:19302`        | Comma-separated list of STUN server URLs         |
 | `ICE_TURN_URLS`        |                                       | Comma-separated list of TURN server URLs         |
-| `TURN_USERNAME`        |                                       | TURN server credential username                  |
-| `TURN_PASSWORD`        |                                       | TURN server credential password                  |
+| `TURN_AUTH_SECRET`     |                                       | coturn `static-auth-secret`; per-user TURN credentials are minted from it |
+| `TURN_CREDENTIAL_TTL`  | `6h`                                  | Lifetime of minted TURN credentials              |
+| `SFU_PUBLIC_IP`        |                                       | Public IP advertised in SFU ICE candidates (1:1 NAT hosts) |
+| `SFU_UDP_PORT`         |                                       | Single UDP port shared by all SFU peer connections |
 | `R2_ACCOUNT_ID`        |                                       | Cloudflare account ID for R2 storage             |
 | `R2_ACCESS_KEY_ID`     |                                       | R2 access key ID                                 |
 | `R2_SECRET_ACCESS_KEY` |                                       | R2 secret access key                             |

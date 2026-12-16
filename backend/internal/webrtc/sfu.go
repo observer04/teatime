@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/observer/teatime/internal/pubsub"
+	"github.com/pion/ice/v2"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v3"
 )
@@ -23,10 +25,33 @@ type SFU struct {
 	config *SFUConfig
 	pubsub pubsub.PubSub
 	logger *slog.Logger
+
+	// Single-port UDP mux shared by every participant (see StartUDPMux).
+	udpConn net.PacketConn
+	udpMux  ice.UDPMux
+
+	// onParticipantLost, when set, is invoked when a participant's peer connection fails
+	// on its own (not through an explicit leave). The signaling layer uses it to run the
+	// normal leave path so peers are notified and the call can end.
+	onParticipantLost func(room *SFURoom, p *SFUParticipant)
+}
+
+// SetParticipantLostHandler registers the callback for participants whose peer connection failed.
+func (s *SFU) SetParticipantLostHandler(fn func(room *SFURoom, p *SFUParticipant)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onParticipantLost = fn
 }
 
 type SFUConfig struct {
 	ICEServers []webrtc.ICEServer
+
+	// PublicIP, when set, is advertised as the SFU's host candidate address (1:1 NAT,
+	// e.g. a cloud VM whose public IP is not bound to any local interface).
+	PublicIP string
+	// UDPPort, when non-zero, makes every participant share this single UDP port
+	// instead of using random ephemeral ports, so it can be published and firewalled.
+	UDPPort int
 }
 
 type SFURoom struct {
@@ -57,8 +82,11 @@ type SFUParticipant struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Candidate Buffering
+	// Candidate Buffering.
+	// Local candidates are held back until the client can have received our offer
+	// (candidatesReleased), then sent immediately as they are gathered.
 	pendingCandidates       []*webrtc.ICECandidate
+	candidatesReleased      bool
 	remotePendingCandidates []webrtc.ICECandidateInit
 
 	// Track subscriptions (Sender side)
@@ -99,6 +127,81 @@ func NewSFU(config *SFUConfig, ps pubsub.PubSub, logger *slog.Logger) *SFU {
 		pubsub: ps,
 		logger: logger.With("component", "sfu"),
 	}
+}
+
+// StartUDPMux opens the shared UDP port configured in SFUConfig.UDPPort. It is a no-op when
+// no port is configured. Call it once at startup, before any participant joins.
+func (s *SFU) StartUDPMux() error {
+	if s.config == nil || s.config.UDPPort == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.udpMux != nil {
+		return nil
+	}
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: s.config.UDPPort})
+	if err != nil {
+		return fmt.Errorf("sfu: listen on udp port %d: %w", s.config.UDPPort, err)
+	}
+	s.udpConn = conn
+	s.udpMux = webrtc.NewICEUDPMux(nil, conn)
+	s.logger.Info("SFU UDP mux listening", "port", s.config.UDPPort, "public_ip", s.config.PublicIP)
+	return nil
+}
+
+// Close releases the shared UDP port, if any.
+func (s *SFU) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var err error
+	if s.udpMux != nil {
+		err = s.udpMux.Close()
+		s.udpMux = nil
+		s.udpConn = nil
+	}
+	return err
+}
+
+// newSettingEngine builds the per-connection pion settings: the public NAT mapping and
+// the shared UDP port. Without either, pion keeps its defaults (random ports, local IPs).
+func (s *SFU) newSettingEngine() webrtc.SettingEngine {
+	se := webrtc.SettingEngine{}
+	s.mu.RLock()
+	mux := s.udpMux
+	s.mu.RUnlock()
+
+	if s.config != nil && s.config.PublicIP != "" {
+		// Replace host candidates with the public address so remote peers can reach us.
+		se.SetNAT1To1IPs([]string{s.config.PublicIP}, webrtc.ICECandidateTypeHost)
+	}
+	if mux != nil {
+		se.SetICEUDPMux(mux)
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	}
+	return se
+}
+
+// iceServers returns the ICE servers for server-side peer connections. When the SFU
+// advertises a public IP it is directly reachable, and STUN/relay gathering is pointless.
+func (s *SFU) iceServers() []webrtc.ICEServer {
+	if s.config.PublicIP != "" && s.config.UDPPort != 0 {
+		return nil
+	}
+	return s.config.ICEServers
+}
+
+// RoomsForUser returns the IDs of every SFU room the user currently participates in.
+func (s *SFU) RoomsForUser(userID uuid.UUID) []uuid.UUID {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var rooms []uuid.UUID
+	for id, room := range s.rooms {
+		if room.GetParticipant(userID) != nil {
+			rooms = append(rooms, id)
+		}
+	}
+	return rooms
 }
 
 func (s *SFU) GetOrCreateRoom(roomID uuid.UUID) *SFURoom {
@@ -210,9 +313,9 @@ func (s *SFU) JoinRoom(ctx context.Context, roomID, userID uuid.UUID, username s
 		return nil, err
 	}
 
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(webrtc.SettingEngine{}))
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(s.newSettingEngine()))
 
-	config := webrtc.Configuration{ICEServers: s.config.ICEServers}
+	config := webrtc.Configuration{ICEServers: s.iceServers()}
 	pc, err := api.NewPeerConnection(config)
 	if err != nil {
 		pCancel()
@@ -260,14 +363,32 @@ func (s *SFU) JoinRoom(ctx context.Context, roomID, userID uuid.UUID, username s
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
-			room.RemoveParticipant(userID)
-			if room.ParticipantCount() == 0 {
-				s.DeleteRoom(roomID)
-			}
+		if state != webrtc.PeerConnectionStateFailed && state != webrtc.PeerConnectionStateClosed {
+			return
+		}
+		// Ignore stale connections: a participant that was replaced (rejoin) or already
+		// removed through the leave path must not tear down its successor.
+		if room.GetParticipant(userID) != participant {
+			return
+		}
+		s.mu.RLock()
+		lost := s.onParticipantLost
+		s.mu.RUnlock()
+		if lost != nil {
+			lost(room, participant)
+			return
+		}
+		room.RemoveParticipant(userID)
+		if room.ParticipantCount() == 0 {
+			s.DeleteRoom(roomID)
 		}
 	})
 
+	// A client that reconnects (or rejoins after a dropped socket) must not leave its previous
+	// peer connection behind as a ghost.
+	if old := room.GetParticipant(userID); old != nil {
+		room.RemoveParticipant(userID)
+	}
 	room.AddParticipant(participant)
 
 	// Subscribe to existing tracks
@@ -535,17 +656,25 @@ func (p *SFUParticipant) HandleAnswer(ctx context.Context, sdp string) error {
 		}
 	}
 
+	// An answer proves the client has our offer; make sure nothing is still held back.
+	p.releaseCandidates(ctx)
+
 	if pending {
 		p.processNegotiation(ctx)
 	}
 	return nil
 }
 
-// Helpers for offer/candidate/close remain similar...
+// sendICECandidate forwards a locally gathered candidate to the client. Candidates are
+// buffered until the offer has been handed to the client (releaseCandidates), because the
+// client cannot apply a candidate before it has our remote description.
+//
+// The gate is an explicit flag rather than pc.CurrentLocalDescription(): that accessor
+// stays nil until the offer/answer exchange completes, so gating on it kept candidates
+// buffered forever on the initial offer, which is delivered inside call.config.
 func (p *SFUParticipant) sendICECandidate(ctx context.Context, candidate *webrtc.ICECandidate) {
 	p.mu.Lock()
-	// FIX 13: Candidate Race - Buffer if offer not sent (no local description)
-	if p.pc.CurrentLocalDescription() == nil {
+	if !p.candidatesReleased {
 		p.pendingCandidates = append(p.pendingCandidates, candidate)
 		p.mu.Unlock()
 		return
@@ -553,6 +682,20 @@ func (p *SFUParticipant) sendICECandidate(ctx context.Context, candidate *webrtc
 	p.mu.Unlock()
 
 	p.emitCandidate(ctx, candidate)
+}
+
+// releaseCandidates marks the offer as delivered and flushes buffered candidates.
+// Candidates gathered afterwards are emitted immediately. It is safe to call repeatedly.
+func (p *SFUParticipant) releaseCandidates(ctx context.Context) {
+	p.mu.Lock()
+	p.candidatesReleased = true
+	candidates := p.pendingCandidates
+	p.pendingCandidates = nil
+	p.mu.Unlock()
+
+	for _, c := range candidates {
+		p.emitCandidate(ctx, c)
+	}
 }
 
 func (p *SFUParticipant) emitCandidate(ctx context.Context, candidate *webrtc.ICECandidate) {
@@ -580,15 +723,8 @@ func (p *SFUParticipant) sendOffer(ctx context.Context, sdp string) {
 	}
 	_ = p.sfu.pubsub.Publish(ctx, msg.Topic, msg)
 
-	// FIX 13: Flush pending candidates after offer is sent
-	p.mu.Lock()
-	candidates := p.pendingCandidates
-	p.pendingCandidates = nil
-	p.mu.Unlock()
-
-	for _, c := range candidates {
-		p.emitCandidate(ctx, c)
-	}
+	// Flush candidates that were buffered while the offer was being prepared
+	p.releaseCandidates(ctx)
 }
 
 func (p *SFUParticipant) HandleICECandidate(ctx context.Context, cand interface{}) error {
@@ -666,6 +802,9 @@ func (p *SFUParticipant) HandleOffer(ctx context.Context, sdp string) (string, e
 	if err := p.pc.SetLocalDescription(answer); err != nil {
 		return "", err
 	}
+
+	// The answer is about to be sent; candidates gathered for it may follow.
+	p.releaseCandidates(ctx)
 
 	return answer.SDP, nil
 }

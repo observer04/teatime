@@ -137,20 +137,19 @@ func TestConfig_GetICEServers(t *testing.T) {
 		{
 			name: "STUN and TURN",
 			cfg: Config{
-				STUNURLs:     []string{"stun:stun.google.com:19302"},
-				TURNURLs:     []string{"turn:turn.example.com:3478"},
-				TURNUsername: "user",
-				TURNPassword: "pass",
+				STUNURLs:       []string{"stun:stun.google.com:19302"},
+				TURNURLs:       []string{"turn:turn.example.com:3478"},
+				TURNAuthSecret: "shared-secret",
 			},
 			wantLen:  2,
 			wantTURN: true,
 		},
 		{
-			name: "TURN without credentials ignored",
+			name: "TURN without auth secret ignored",
 			cfg: Config{
 				STUNURLs: []string{"stun:stun.google.com:19302"},
 				TURNURLs: []string{"turn:turn.example.com:3478"},
-				// No username/password
+				// No auth secret
 			},
 			wantLen: 1, // Only STUN
 		},
@@ -163,15 +162,15 @@ func TestConfig_GetICEServers(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			servers := tt.cfg.GetICEServers()
+			servers := tt.cfg.GetICEServers(uuid.New())
 			if len(servers) != tt.wantLen {
 				t.Errorf("got %d servers, want %d", len(servers), tt.wantLen)
 			}
 
 			if tt.wantTURN && len(servers) >= 2 {
 				turnServer := servers[1]
-				if turnServer.Username != tt.cfg.TURNUsername {
-					t.Errorf("TURN username %q != %q", turnServer.Username, tt.cfg.TURNUsername)
+				if turnServer.Username == "" || turnServer.Credential == "" {
+					t.Errorf("TURN server missing minted credentials: %+v", turnServer)
 				}
 			}
 		})
