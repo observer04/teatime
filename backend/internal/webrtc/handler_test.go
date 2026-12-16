@@ -1008,3 +1008,46 @@ func TestCallHandler_ThreeParticipantsP2P_MuteRelaysToBothOthers(t *testing.T) {
 		t.Error("Charlie did not receive mute update")
 	}
 }
+
+func TestCallHandler_HandleMuteUpdate_RelaysScreenSharing(t *testing.T) {
+	handler, mgr, ps := newTestCallHandler(t)
+	ctx := context.Background()
+
+	roomID := uuid.New()
+	aliceID := uuid.New()
+	bobID := uuid.New()
+
+	_, _ = mgr.JoinCall(ctx, roomID, aliceID, "alice")
+	_, _ = mgr.JoinCall(ctx, roomID, bobID, "bob")
+
+	received := make(chan *pubsub.Message, 2)
+	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(bobID.String()), func(ctx context.Context, msg *pubsub.Message) {
+		received <- msg
+	})
+	defer func() { _ = sub.Unsubscribe() }()
+
+	sigCtx := &SignalingContext{UserID: aliceID, Username: "alice"}
+	for _, tc := range []struct {
+		name    string
+		payload map[string]interface{}
+		want    bool
+	}{
+		{"screen share starts", map[string]interface{}{"kind": "screen", "muted": false, "screen_sharing": true}, true},
+		{"screen share stops", map[string]interface{}{"kind": "screen", "muted": false, "screen_sharing": false}, false},
+		{"flag ignored on other kinds", map[string]interface{}{"kind": "video", "muted": true, "screen_sharing": true}, false},
+	} {
+		tc.payload["room_id"] = roomID.String()
+		payload, _ := json.Marshal(tc.payload)
+		require.NoError(t, handler.HandleMuteUpdate(ctx, sigCtx, payload), tc.name)
+
+		select {
+		case msg := <-received:
+			var got map[string]interface{}
+			_ = json.Unmarshal(msg.Payload, &got)
+			assert.Equal(t, tc.want, got["screen_sharing"], tc.name)
+			assert.Equal(t, aliceID.String(), got["user_id"], tc.name)
+		case <-time.After(200 * time.Millisecond):
+			t.Fatalf("%s: Bob did not receive the update", tc.name)
+		}
+	}
+}

@@ -11,13 +11,14 @@ import {
   Minimize2,
   Users,
   ScreenShare,
+  ScreenShareOff,
   Move
 } from 'lucide-react';
 
 /**
  * Remote video tile for main display (large)
  */
-function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
+function RemoteVideoTile({ stream, username, isMuted, isVideoOff, isScreenSharing }) {
   const videoRef = React.useRef(null);
   // The <video> element is unmounted while the camera is off, so the stream has to be
   // re-attached to the new element whenever it comes back.
@@ -44,7 +45,8 @@ function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
           ref={videoRef}
           autoPlay
           playsInline
-          className="w-full h-full object-cover"
+          // A shared screen is letterboxed, never cropped.
+          className={`w-full h-full ${isScreenSharing ? 'object-contain bg-black' : 'object-cover'}`}
         />
       ) : (
         <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-500/20 to-purple-500/20">
@@ -54,6 +56,13 @@ function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
         </div>
       )}
       
+      {isScreenSharing && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 flex items-center gap-2 px-4 py-2 bg-blue-600/80 backdrop-blur-sm rounded-full text-white text-sm font-medium">
+          <ScreenShare className="w-4 h-4" />
+          {username || 'Someone'} is sharing their screen
+        </div>
+      )}
+
       {/* Name badge */}
       <div className="absolute bottom-20 left-4 flex items-center gap-2">
         <span className="px-4 py-2 bg-black/50 backdrop-blur-sm rounded-full text-white text-base font-medium">
@@ -72,7 +81,7 @@ function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
 /**
  * Local video Picture-in-Picture component (small, draggable)
  */
-function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
+function LocalVideoPiP({ stream, isMuted, isVideoOff, isScreenSharing }) {
   const videoRef = React.useRef(null);
   const pipRef = React.useRef(null);
   const [position, setPosition] = React.useState({ x: 16, y: 80 }); // Top-right with padding
@@ -81,7 +90,8 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
   // Turning the camera off unmounts the <video>; turning it on mounts a fresh element that
   // has no srcObject. Re-attach the stream whenever the element comes back, otherwise the
   // self-view stays black.
-  const showVideo = Boolean(stream) && !isVideoOff;
+  // While sharing, `stream` is the screen capture and shows whether or not the camera is off.
+  const showVideo = Boolean(stream) && (!isVideoOff || isScreenSharing);
 
   React.useEffect(() => {
     const videoEl = videoRef.current;
@@ -177,7 +187,8 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
           autoPlay
           playsInline
           muted
-          className="w-full h-full object-cover"
+          // Never mirrored; a shared screen is letterboxed rather than cropped.
+          className={`w-full h-full ${isScreenSharing ? 'object-contain bg-black' : 'object-cover'}`}
         />
       ) : (
         <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-blue-500/20 to-purple-500/20">
@@ -199,7 +210,7 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
             <MicOff className="w-2.5 h-2.5 text-white" />
           </span>
         )}
-        {isVideoOff && (
+        {isVideoOff && !isScreenSharing && (
           <span className="p-1 bg-red-500/80 rounded-full">
             <VideoOff className="w-2.5 h-2.5 text-white" />
           </span>
@@ -235,6 +246,7 @@ function RemoteVideoGrid({ remoteStreams, participants }) {
               username={entry.username}
               isMuted={media.isMuted}
               isVideoOff={media.isVideoOff}
+              isScreenSharing={media.isScreenSharing}
             />
           </div>
         );
@@ -293,7 +305,9 @@ function CallControls({
   onToggleMute, 
   onToggleVideo, 
   onEndCall,
-  onScreenShare 
+  onScreenShare,
+  isScreenSharing,
+  canScreenShare
 }) {
   return (
     <div className="absolute bottom-8 left-1/2 -translate-x-1/2 flex items-center gap-4">
@@ -324,14 +338,21 @@ function CallControls({
           {isVideoOff ? <VideoOff className="w-5 h-5" /> : <Video className="w-5 h-5" />}
         </button>
 
-        {/* Screen share button */}
-        <button
-          onClick={onScreenShare}
-          className="p-3 rounded-full bg-white/10 hover:bg-white/20 text-white transition-all"
-          title="Share screen"
-        >
-          <ScreenShare className="w-5 h-5" />
-        </button>
+        {/* Screen share button: hidden where the browser cannot capture the screen (e.g. mobile) */}
+        {canScreenShare && (
+          <button
+            onClick={onScreenShare}
+            className={`p-3 rounded-full transition-all ${
+              isScreenSharing
+                ? 'bg-blue-500 hover:bg-blue-600 text-white'
+                : 'bg-white/10 hover:bg-white/20 text-white'
+            }`}
+            title={isScreenSharing ? 'Stop sharing' : 'Share screen'}
+            aria-pressed={Boolean(isScreenSharing)}
+          >
+            {isScreenSharing ? <ScreenShareOff className="w-5 h-5" /> : <ScreenShare className="w-5 h-5" />}
+          </button>
+        )}
 
         {/* End call button */}
         <button
@@ -361,7 +382,11 @@ export default function VideoCallModal({
   onToggleVideo,
   onEndCall,
   participants,
-  callState
+  callState,
+  isScreenSharing = false,
+  screenStream = null,
+  canScreenShare = false,
+  onToggleScreenShare
 }) {
   const [isFullscreen, setIsFullscreen] = React.useState(false);
   const modalRef = React.useRef(null);
@@ -457,6 +482,7 @@ export default function VideoCallModal({
                 username={remoteStreamEntries[0][1].username}
                 isMuted={remoteMediaState(participants, remoteStreamEntries[0][0], remoteStreamEntries[0][1]).isMuted}
                 isVideoOff={remoteMediaState(participants, remoteStreamEntries[0][0], remoteStreamEntries[0][1]).isVideoOff}
+                isScreenSharing={remoteMediaState(participants, remoteStreamEntries[0][0], remoteStreamEntries[0][1]).isScreenSharing}
               />
             ) : (
               // Multiple remote participants - grid
@@ -469,9 +495,10 @@ export default function VideoCallModal({
           
           {/* Local video PiP - always visible */}
           <LocalVideoPiP
-            stream={localStream}
+            stream={isScreenSharing && screenStream ? screenStream : localStream}
             isMuted={isMuted}
             isVideoOff={isVideoOff}
+            isScreenSharing={isScreenSharing}
           />
         </div>
 
@@ -485,10 +512,9 @@ export default function VideoCallModal({
             onEndCall();
             onClose?.();
           }}
-          onScreenShare={() => {
-            // Screen sharing could be implemented here
-            console.log('Screen share not yet implemented');
-          }}
+          onScreenShare={onToggleScreenShare}
+          isScreenSharing={isScreenSharing}
+          canScreenShare={canScreenShare && Boolean(onToggleScreenShare)}
         />
       </div>
     </div>

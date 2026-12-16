@@ -891,3 +891,45 @@ func TestSFUHandler_HandleSFUMuteUpdate_AloneInRoom(t *testing.T) {
 		// Correct — no mute update should be published when user is alone
 	}
 }
+
+func TestSFUHandler_HandleSFUMuteUpdate_RelaysScreenSharing(t *testing.T) {
+	handler, sfu, _, ps := newTestSFUHandler(t)
+	ctx := context.Background()
+
+	roomID := uuid.New()
+	aliceID := uuid.New()
+	bobID := uuid.New()
+
+	addSFURoomParticipant(t, sfu, roomID, aliceID, "alice")
+	addSFURoomParticipant(t, sfu, roomID, bobID, "bob")
+
+	received := make(chan *pubsub.Message, 2)
+	sub, _ := ps.Subscribe(ctx, pubsub.Topics.User(bobID.String()), func(ctx context.Context, msg *pubsub.Message) {
+		received <- msg
+	})
+	defer func() { _ = sub.Unsubscribe() }()
+
+	sigCtx := &SignalingContext{UserID: aliceID, Username: "alice"}
+	for _, tc := range []struct {
+		name    string
+		payload map[string]interface{}
+		want    bool
+	}{
+		{"screen share starts", map[string]interface{}{"kind": "screen", "muted": false, "screen_sharing": true}, true},
+		{"screen share stops", map[string]interface{}{"kind": "screen", "muted": false, "screen_sharing": false}, false},
+		{"flag ignored on other kinds", map[string]interface{}{"kind": "audio", "muted": true, "screen_sharing": true}, false},
+	} {
+		tc.payload["room_id"] = roomID.String()
+		payload, _ := json.Marshal(tc.payload)
+		require.NoError(t, handler.HandleSFUMuteUpdate(ctx, sigCtx, payload), tc.name)
+
+		select {
+		case msg := <-received:
+			var got map[string]interface{}
+			_ = json.Unmarshal(msg.Payload, &got)
+			assert.Equal(t, tc.want, got["screen_sharing"], tc.name)
+		case <-time.After(200 * time.Millisecond):
+			t.Fatalf("%s: Bob did not receive the update", tc.name)
+		}
+	}
+}
