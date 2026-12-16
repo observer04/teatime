@@ -29,6 +29,7 @@ const (
 	EventTypeMemberJoined   = "room.member_joined"
 	EventTypeMemberLeft     = "room.member_left"
 	EventTypeRoomUpdated    = "room.updated"
+	EventTypeMemberUpdated  = "room.member_updated"
 	EventTypePresence       = "presence"
 )
 
@@ -158,10 +159,21 @@ type MemberLeftPayload struct {
 	RemovedBy      uuid.UUID `json:"removed_by"` // Same as UserID if self-left
 }
 
-// RoomUpdatedPayload broadcasts when a conversation is updated (e.g., title change)
+// MemberUpdatedPayload broadcasts when a member's role changes (promote/demote)
+type MemberUpdatedPayload struct {
+	ConversationID uuid.UUID `json:"conversation_id"`
+	UserID         uuid.UUID `json:"user_id"`
+	Username       string    `json:"username"`
+	Role           string    `json:"role"`
+	UpdatedBy      uuid.UUID `json:"updated_by"`
+}
+
+// RoomUpdatedPayload broadcasts when a conversation is updated (e.g., title or description change).
+// Description is a pointer so an explicit empty description (cleared) is distinguishable from "not changed".
 type RoomUpdatedPayload struct {
 	ConversationID uuid.UUID `json:"conversation_id"`
 	Title          string    `json:"title,omitempty"`
+	Description    *string   `json:"description,omitempty"`
 	UpdatedBy      uuid.UUID `json:"updated_by"`
 }
 
