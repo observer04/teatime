@@ -103,3 +103,131 @@ export function attachPeerDiagnostics(pc, getRoomId, peerId) {
     summary,
   };
 }
+
+const SFU_STATS_INTERVAL_MS = 10_000;
+const SFU_TRACK_EVENT_WINDOW_MS = 60_000;
+const SFU_TRACK_EVENTS_PER_WINDOW = 20; // well under the backend's 120 per minute per socket
+const SFU_MAX_STREAMS_IN_STATS = 12; // keeps one sfu_stats message far below the backend's 4 KB cap
+
+/**
+ * Reduce an RTCStatsReport from the SFU connection to a compact summary: inbound packets received
+ * and lost per kind, frames decoded per remote stream, and outbound bytes and frames encoded.
+ * `streamOf(trackId)` names the remote stream (or user) a receiving track belongs to.
+ */
+export function summarizeSfuStats(report, streamOf = () => undefined) {
+  const inbound = { video: { pkts: 0, lost: 0 }, audio: { pkts: 0, lost: 0 } };
+  const frames = {};
+  const out = { bytes: 0, frames: 0 };
+  report.forEach((r) => {
+    const kind = r.kind || r.mediaType;
+    if (r.type === 'inbound-rtp' && inbound[kind]) {
+      inbound[kind].pkts += r.packetsReceived || 0;
+      inbound[kind].lost += Math.max(0, r.packetsLost || 0);
+      if (kind === 'video' && Object.keys(frames).length < SFU_MAX_STREAMS_IN_STATS) {
+        const key = String(streamOf(r.trackIdentifier) || r.trackIdentifier || r.ssrc || '?').slice(0, 12);
+        frames[key] = (frames[key] || 0) + (r.framesDecoded || 0);
+      }
+    } else if (r.type === 'outbound-rtp' && (kind === 'video' || kind === 'audio')) {
+      out.bytes += r.bytesSent || 0;
+      if (kind === 'video') out.frames += r.framesEncoded || 0;
+    }
+  });
+  return { in_video: inbound.video, in_audio: inbound.audio, frames_decoded: frames, out };
+}
+
+/**
+ * call.diag reporting for the SFU (group-call) PeerConnection: the same state, candidate and
+ * selected-pair reports as a P2P peer (tagged peer: 'sfu'), plus rate-limited track added/removed
+ * events and a periodic `sfu_stats` while connected. Call `finish()` when leaving: it sends one last
+ * `sfu_stats` and stops the timer. `getRoomId` is read lazily.
+ */
+export function attachSfuDiagnostics(pc, getRoomId, { intervalMs = SFU_STATS_INTERVAL_MS } = {}) {
+  const base = attachPeerDiagnostics(pc, getRoomId, 'sfu');
+  const send = (roomId, event, data) => sendCallDiag(roomId, event, { peer: 'sfu', ...data });
+  const trackStreams = new Map(); // track id -> stream (or user) label
+  const reportedRemoved = new Set();
+  let trackEvents = [];
+  let timer = null;
+  let finished = false;
+  let inFlight = false;
+
+  const allowTrackEvent = () => {
+    const now = Date.now();
+    trackEvents = trackEvents.filter((t) => now - t < SFU_TRACK_EVENT_WINDOW_MS);
+    if (trackEvents.length >= SFU_TRACK_EVENTS_PER_WINDOW) return false;
+    trackEvents.push(now);
+    return true;
+  };
+
+  const reportStats = async (roomId, extra = {}) => {
+    try {
+      const report = await pc.getStats();
+      send(roomId, 'sfu_stats', {
+        ...extra,
+        state: pc.connectionState,
+        ...summarizeSfuStats(report, (id) => trackStreams.get(id)),
+      });
+    } catch (err) {
+      base.error('sfu_getStats', err);
+    }
+  };
+
+  const stopTimer = () => {
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
+
+  const startTimer = () => {
+    if (timer || finished) return;
+    timer = setInterval(async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        await reportStats(getRoomId());
+      } finally {
+        inFlight = false;
+      }
+    }, intervalMs);
+  };
+
+  pc.addEventListener('connectionstatechange', () => {
+    if (pc.connectionState === 'connected') startTimer();
+    else stopTimer();
+  });
+
+  const trackRemoved = (track, stream, reason) => {
+    if (!track || reportedRemoved.has(track.id)) return;
+    reportedRemoved.add(track.id);
+    if (allowTrackEvent()) {
+      send(getRoomId(), 'sfu_track_removed', { stream: stream?.id, track: track.id, kind: track.kind, reason });
+    }
+  };
+
+  return {
+    ...base,
+    /** Call from ontrack. `owner` is the user ID once sfu.tracks has told us (optional). */
+    trackAdded(track, stream, owner) {
+      if (!track) return;
+      trackStreams.set(track.id, owner || stream?.id);
+      reportedRemoved.delete(track.id);
+      if (allowTrackEvent()) {
+        send(getRoomId(), 'sfu_track_added', { stream: stream?.id, user: owner, track: track.id, kind: track.kind });
+      }
+      track.addEventListener?.('ended', () => trackRemoved(track, stream, 'ended'));
+      stream?.addEventListener?.('removetrack', (event) => {
+        if (event.track === track) trackRemoved(track, stream, 'removed');
+      });
+    },
+    /** Send a last sfu_stats (when connected) and stop the timer; safe to call more than once. */
+    finish() {
+      if (finished) return;
+      finished = true;
+      stopTimer();
+      if (pc.connectionState === 'connected') {
+        // Start the read before the caller closes the connection.
+        void reportStats(getRoomId(), { final: true });
+      }
+    },
+    isTimerRunning: () => timer !== null,
+  };
+}

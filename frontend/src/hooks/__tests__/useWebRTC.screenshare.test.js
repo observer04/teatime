@@ -98,7 +98,10 @@ describe('useWebRTC screen sharing', () => {
 
     await act(async () => { await result.current.toggleScreenShare(); });
 
-    expect(mockGetDisplayMedia).toHaveBeenCalledWith({ video: true, audio: false });
+    expect(mockGetDisplayMedia).toHaveBeenCalledWith({
+      video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 15 } },
+      audio: false,
+    });
     expect(videoSender.replaceTrack).toHaveBeenCalledWith(screen);
     expect(pc.senders.find((s) => s.track === mic).replaceTrack).not.toHaveBeenCalled();
     expect(result.current.isScreenSharing).toBe(true);
