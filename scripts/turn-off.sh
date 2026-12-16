@@ -11,6 +11,12 @@ if ! command -v gcloud >/dev/null 2>&1; then
   exit 1
 fi
 
+# Use the dedicated "teatime" gcloud configuration when it exists, so the
+# script works without changing the active configuration or account.
+if [[ -z "${CLOUDSDK_ACTIVE_CONFIG_NAME:-}" ]] && gcloud config configurations describe teatime >/dev/null 2>&1; then
+  export CLOUDSDK_ACTIVE_CONFIG_NAME=teatime
+fi
+
 if [[ -z "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null)" ]]; then
   echo "Error: gcloud is not logged in. Run 'gcloud auth login' first." >&2
   exit 1
