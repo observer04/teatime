@@ -141,10 +141,23 @@ jobs:
             echo "APP_BASE_URL=https://${{ secrets.APP_HOST }}" >> .env
             echo "API_BASE_URL=https://${{ secrets.APP_HOST }}/api" >> .env
             echo "GOOGLE_REDIRECT_URL=https://${{ secrets.APP_HOST }}/api/auth/google/callback" >> .env
+            # Shared secret for TURN REST credentials: the backend mints per-user
+            # credentials from it and coturn verifies them with static-auth-secret.
+            TURN_AUTH_SECRET='${{ secrets.TURN_AUTH_SECRET }}'
+            if [ -z "$TURN_AUTH_SECRET" ]; then
+              echo "ERROR: TURN_AUTH_SECRET secret is not set"
+              exit 1
+            fi
+            echo "TURN_AUTH_SECRET=${TURN_AUTH_SECRET}" >> .env
             # GCP uses 1:1 NAT, so coturn needs external-ip=PUBLIC/PRIVATE.
             PRIVATE_IP=$(ip -4 route get 1.1.1.1 | grep -oP 'src \K\S+')
             echo "coturn external-ip=${{ secrets.DEPLOY_HOST }}/${PRIVATE_IP}"
             sed -i "s#^external-ip=.*#external-ip=${{ secrets.DEPLOY_HOST }}/${PRIVATE_IP}#" infra/turnserver.conf
+            sed -i "s#^static-auth-secret=.*#static-auth-secret=${TURN_AUTH_SECRET}#" infra/turnserver.conf
+            if ! grep -q '^use-auth-secret' infra/turnserver.conf || grep -q '^user=' infra/turnserver.conf; then
+              echo "ERROR: infra/turnserver.conf is not using use-auth-secret"
+              exit 1
+            fi
             
             echo "Login to GHCR..."
             if ! echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin; then

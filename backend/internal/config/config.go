@@ -3,7 +3,9 @@ package config
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds all application configuration.
@@ -29,10 +31,16 @@ type Config struct {
 	StaticDir string
 
 	// WebRTC / TURN
-	ICESTUNURLs  []string
-	ICETURNURLs  []string
-	TURNUsername string
-	TURNPassword string
+	ICESTUNURLs []string
+	ICETURNURLs []string
+	// TURNAuthSecret is the coturn static-auth-secret used to mint per-user TURN credentials.
+	TURNAuthSecret string
+	// TURNCredentialTTL is the lifetime of minted TURN credentials.
+	TURNCredentialTTL time.Duration
+
+	// SFU media transport
+	SFUPublicIP string // public address advertised in SFU ICE candidates (1:1 NAT)
+	SFUUDPPort  int    // single UDP port shared by all SFU peer connections (0 = ephemeral ports)
 
 	// R2 / File Storage
 	R2AccountID       string
@@ -73,8 +81,25 @@ func Load() (*Config, error) {
 	// WebRTC / TURN configuration
 	cfg.ICESTUNURLs = splitEnv("ICE_STUN_URLS", "stun:stun.l.google.com:19302")
 	cfg.ICETURNURLs = splitEnv("ICE_TURN_URLS", "")
-	cfg.TURNUsername = os.Getenv("TURN_USERNAME")
-	cfg.TURNPassword = os.Getenv("TURN_PASSWORD")
+	cfg.TURNAuthSecret = os.Getenv("TURN_AUTH_SECRET")
+	cfg.TURNCredentialTTL = 6 * time.Hour
+	if v := os.Getenv("TURN_CREDENTIAL_TTL"); v != "" {
+		ttl, err := time.ParseDuration(v)
+		if err != nil || ttl <= 0 {
+			return nil, fmt.Errorf("TURN_CREDENTIAL_TTL must be a positive duration like 6h: %q", v)
+		}
+		cfg.TURNCredentialTTL = ttl
+	}
+
+	// SFU media transport: public IP + one UDP port that is published/firewalled.
+	cfg.SFUPublicIP = os.Getenv("SFU_PUBLIC_IP")
+	if v := os.Getenv("SFU_UDP_PORT"); v != "" {
+		port, err := strconv.Atoi(v)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("SFU_UDP_PORT must be a port number: %q", v)
+		}
+		cfg.SFUUDPPort = port
+	}
 
 	// R2 / File Storage configuration
 	cfg.R2AccountID = os.Getenv("R2_ACCOUNT_ID")

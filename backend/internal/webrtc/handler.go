@@ -15,13 +15,13 @@ import (
 type CallHandler struct {
 	manager  *Manager
 	convRepo *database.ConversationRepository
-	callRepo *database.CallRepository
+	callRepo CallStore
 	pubsub   pubsub.PubSub
 	logger   *slog.Logger
 }
 
 // NewCallHandler creates a new call handler
-func NewCallHandler(mgr *Manager, convRepo *database.ConversationRepository, callRepo *database.CallRepository, ps pubsub.PubSub, logger *slog.Logger) *CallHandler {
+func NewCallHandler(mgr *Manager, convRepo *database.ConversationRepository, callRepo CallStore, ps pubsub.PubSub, logger *slog.Logger) *CallHandler {
 	return &CallHandler{
 		manager:  mgr,
 		convRepo: convRepo,
@@ -134,7 +134,7 @@ func (h *CallHandler) HandleJoin(ctx context.Context, sigCtx *SignalingContext, 
 	// Return config with ICE servers and current participants
 	config := &CallConfigPayload{
 		RoomID:       roomID,
-		ICEServers:   h.manager.GetConfig().GetICEServers(),
+		ICEServers:   h.manager.GetConfig().GetICEServers(sigCtx.UserID),
 		Participants: room.GetParticipants(),
 		IsInitiator:  isInitiator,
 	}
@@ -218,22 +218,37 @@ func (h *CallHandler) HandleLeave(ctx context.Context, sigCtx *SignalingContext,
 		return &CallError{Code: "invalid_room", Message: "Invalid room ID"}
 	}
 
-	// Get room before leaving to check if it will become empty
+	h.leaveRoom(ctx, roomID, sigCtx.UserID, sigCtx.Username)
+	return nil
+}
+
+// leaveRoom removes a user from a P2P room, broadcasts the departure, records left_at
+// and ends the call in the database when the room becomes empty.
+// It is idempotent: leaving a room the user is not in does nothing.
+func (h *CallHandler) leaveRoom(ctx context.Context, roomID, userID uuid.UUID, username string) {
 	room := h.manager.GetRoom(roomID)
-	var callID uuid.UUID
-	if room != nil {
-		callID = room.GetCallID()
+	if room == nil || !room.HasParticipant(userID) {
+		return
+	}
+	callID := room.GetCallID()
+
+	h.manager.LeaveCall(ctx, roomID, userID, username)
+
+	if callID == uuid.Nil || h.callRepo == nil {
+		return
 	}
 
-	h.manager.LeaveCall(ctx, roomID, sigCtx.UserID, sigCtx.Username)
+	if err := h.callRepo.RemoveParticipant(ctx, callID, userID); err != nil {
+		h.logger.Error("failed to record call participant leave", "error", err, "call_id", callID, "user_id", userID)
+	}
 
 	// If the room was deleted (became empty), end the call in the database
-	if room != nil && h.manager.GetRoom(roomID) == nil && callID != uuid.Nil && h.callRepo != nil {
+	if h.manager.GetRoom(roomID) == nil {
 		h.logger.Info("ending call in database", "call_id", callID)
-		_ = h.callRepo.EndCall(ctx, callID)
+		if err := h.callRepo.EndCall(ctx, callID); err != nil {
+			h.logger.Error("failed to end call", "error", err, "call_id", callID)
+		}
 	}
-
-	return nil
 }
 
 // HandleOffer relays an SDP offer to target participant
@@ -537,9 +552,15 @@ func (h *CallHandler) IsUserInRoom(roomID, userID uuid.UUID) bool {
 	return room.HasParticipant(userID)
 }
 
-// HandleDisconnect cleans up user from all rooms
+// HandleDisconnect removes a user from every P2P room they are in, regardless of which
+// websocket room subscriptions they held. It runs the normal leave path for each room so
+// remaining participants are notified and the call is ended in the database when it empties.
 func (h *CallHandler) HandleDisconnect(ctx context.Context, userID uuid.UUID, username string) {
-	if h.manager != nil {
-		h.manager.HandleDisconnect(ctx, userID)
+	if h.manager == nil {
+		return
+	}
+	for _, roomID := range h.manager.RoomsForUser(userID) {
+		h.logger.Info("cleaning up disconnected user from P2P room", "user_id", userID, "room_id", roomID)
+		h.leaveRoom(ctx, roomID, userID, username)
 	}
 }

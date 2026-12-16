@@ -5,9 +5,14 @@ package webrtc
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha1" //nolint:gosec // HMAC-SHA1 is mandated by the TURN REST API / coturn use-auth-secret
+	"encoding/base64"
 	"encoding/json"
 	"log/slog"
+	"strconv"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/observer/teatime/internal/pubsub"
@@ -21,48 +26,83 @@ type ICEServer struct {
 	Credential string   `json:"credential,omitempty"`
 }
 
+// DefaultTURNCredentialTTL is how long minted TURN credentials stay valid.
+const DefaultTURNCredentialTTL = 6 * time.Hour
+
 // Config holds WebRTC-related configuration
 type Config struct {
-	STUNURLs     []string // e.g., ["stun:stun.l.google.com:19302"]
-	TURNURLs     []string // e.g., ["turn:your-server:3478"]
-	TURNUsername string
-	TURNPassword string
+	STUNURLs []string // e.g., ["stun:stun.l.google.com:19302"]
+	TURNURLs []string // e.g., ["turn:your-server:3478"]
+
+	// TURNAuthSecret is the coturn static-auth-secret. Clients never see it: the backend
+	// derives short-lived per-user credentials from it (TURN REST API scheme).
+	TURNAuthSecret string
+	// TURNCredentialTTL bounds the lifetime of minted credentials. Zero means DefaultTURNCredentialTTL.
+	TURNCredentialTTL time.Duration
+
+	// now allows tests to control the clock.
+	now func() time.Time
 }
 
-// GetICEServers returns the ICE server configuration for clients
-func (c *Config) GetICEServers() []ICEServer {
+// MintTURNCredentials derives time-limited TURN credentials following the TURN REST API
+// convention understood by coturn's use-auth-secret mode:
+//
+//	username   = "<expiry unix seconds>:<userID>"
+//	credential = base64(HMAC-SHA1(secret, username))
+func MintTURNCredentials(secret, userID string, ttl time.Duration, now time.Time) (username, credential string, expiresAt time.Time) {
+	expiresAt = now.Add(ttl)
+	username = strconv.FormatInt(expiresAt.Unix(), 10) + ":" + userID
+	mac := hmac.New(sha1.New, []byte(secret))
+	mac.Write([]byte(username))
+	credential = base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	return username, credential, expiresAt
+}
+
+// turnCredentials returns credentials for the given user, or ok=false when TURN is not configured.
+func (c *Config) turnCredentials(userID uuid.UUID) (username, credential string, ok bool) {
+	if len(c.TURNURLs) == 0 || c.TURNAuthSecret == "" {
+		return "", "", false
+	}
+	ttl := c.TURNCredentialTTL
+	if ttl <= 0 {
+		ttl = DefaultTURNCredentialTTL
+	}
+	now := time.Now()
+	if c.now != nil {
+		now = c.now()
+	}
+	username, credential, _ = MintTURNCredentials(c.TURNAuthSecret, userID.String(), ttl, now)
+	return username, credential, true
+}
+
+// GetICEServers returns the ICE server configuration for a client. TURN credentials are
+// minted per user on every call, so each call config carries fresh time-limited credentials.
+func (c *Config) GetICEServers(userID uuid.UUID) []ICEServer {
 	servers := make([]ICEServer, 0, 2)
 
 	if len(c.STUNURLs) > 0 {
 		servers = append(servers, ICEServer{URLs: c.STUNURLs})
 	}
 
-	if len(c.TURNURLs) > 0 && c.TURNUsername != "" {
+	if username, credential, ok := c.turnCredentials(userID); ok {
 		servers = append(servers, ICEServer{
 			URLs:       c.TURNURLs,
-			Username:   c.TURNUsername,
-			Credential: c.TURNPassword,
+			Username:   username,
+			Credential: credential,
 		})
 	}
 
 	return servers
 }
 
-// GetPionICEServers returns ICE server configuration in Pion WebRTC format
+// GetPionICEServers returns the ICE servers the SFU itself uses (Pion format).
+// Only STUN is returned: the SFU is directly reachable (public IP / UDP mux), so it
+// does not need a TURN relay, and static TURN credentials no longer exist.
 func (c *Config) GetPionICEServers() []pionwebrtc.ICEServer {
-	servers := make([]pionwebrtc.ICEServer, 0, 2)
+	servers := make([]pionwebrtc.ICEServer, 0, 1)
 
 	if len(c.STUNURLs) > 0 {
 		servers = append(servers, pionwebrtc.ICEServer{URLs: c.STUNURLs})
-	}
-
-	if len(c.TURNURLs) > 0 && c.TURNUsername != "" {
-		servers = append(servers, pionwebrtc.ICEServer{
-			URLs:           c.TURNURLs,
-			Username:       c.TURNUsername,
-			Credential:     c.TURNPassword,
-			CredentialType: pionwebrtc.ICECredentialTypePassword,
-		})
 	}
 
 	return servers
@@ -276,6 +316,20 @@ func (m *Manager) LeaveCall(ctx context.Context, roomID, userID uuid.UUID, usern
 	}
 
 	m.logger.Info("user left call", "room_id", roomID, "user_id", userID)
+}
+
+// RoomsForUser returns the IDs of every room the user is currently a participant of.
+func (m *Manager) RoomsForUser(userID uuid.UUID) []uuid.UUID {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var rooms []uuid.UUID
+	for roomID, room := range m.rooms {
+		if room.HasParticipant(userID) {
+			rooms = append(rooms, roomID)
+		}
+	}
+	return rooms
 }
 
 // HandleDisconnect cleans up a user from all rooms (used for unexpected disconnects)

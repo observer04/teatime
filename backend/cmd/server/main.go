@@ -125,18 +125,27 @@ func main() {
 	apiCallHandler := api.NewCallHandler(callRepo, convRepo, logger)
 
 	webrtcConfig := &webrtc.Config{
-		STUNURLs:     cfg.ICESTUNURLs,
-		TURNURLs:     cfg.ICETURNURLs,
-		TURNUsername: cfg.TURNUsername,
-		TURNPassword: cfg.TURNPassword,
+		STUNURLs:          cfg.ICESTUNURLs,
+		TURNURLs:          cfg.ICETURNURLs,
+		TURNAuthSecret:    cfg.TURNAuthSecret,
+		TURNCredentialTTL: cfg.TURNCredentialTTL,
+	}
+	if len(cfg.ICETURNURLs) > 0 && cfg.TURNAuthSecret == "" {
+		slog.Warn("ICE_TURN_URLS is set but TURN_AUTH_SECRET is empty: clients will not receive TURN credentials")
 	}
 	webrtcManager := webrtc.NewManager(webrtcConfig, ps, logger)
 	callHandler := webrtc.NewCallHandler(webrtcManager, convRepo, callRepo, ps, logger)
 
 	sfuConfig := &webrtc.SFUConfig{
 		ICEServers: webrtcConfig.GetPionICEServers(),
+		PublicIP:   cfg.SFUPublicIP,
+		UDPPort:    cfg.SFUUDPPort,
 	}
 	sfu := webrtc.NewSFU(sfuConfig, ps, logger)
+	if err := sfu.StartUDPMux(); err != nil {
+		slog.Error("failed to open SFU UDP port", "error", err)
+		os.Exit(1)
+	}
 	sfuHandler := webrtc.NewSFUHandler(sfu, webrtcManager, convRepo, callRepo, ps, logger)
 
 	wsHub := websocket.NewHub(authService, convRepo, userRepo, attachmentRepo, ps, logger)
@@ -190,6 +199,7 @@ func main() {
 	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer timeoutCancel()
 
+	_ = sfu.Close()
 	if err := srv.Shutdown(timeoutCtx); err != nil {
 		slog.Error("forced shutdown", "error", err)
 	}

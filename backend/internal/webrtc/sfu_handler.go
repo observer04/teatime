@@ -20,7 +20,7 @@ type SFUHandler struct {
 	sfu      *SFU
 	p2pMgr   *Manager // P2P manager for 1:1 calls
 	convRepo *database.ConversationRepository
-	callRepo *database.CallRepository
+	callRepo CallStore
 	pubsub   pubsub.PubSub
 	logger   *slog.Logger
 }
@@ -30,11 +30,11 @@ func NewSFUHandler(
 	sfu *SFU,
 	p2pMgr *Manager,
 	convRepo *database.ConversationRepository,
-	callRepo *database.CallRepository,
+	callRepo CallStore,
 	ps pubsub.PubSub,
 	logger *slog.Logger,
 ) *SFUHandler {
-	return &SFUHandler{
+	h := &SFUHandler{
 		sfu:      sfu,
 		p2pMgr:   p2pMgr,
 		convRepo: convRepo,
@@ -42,6 +42,12 @@ func NewSFUHandler(
 		pubsub:   ps,
 		logger:   logger.With("component", "sfu_handler"),
 	}
+	// A participant whose peer connection dies (e.g. ICE never connected) goes through the
+	// normal leave path instead of silently vanishing from the room.
+	sfu.SetParticipantLostHandler(func(room *SFURoom, p *SFUParticipant) {
+		h.leaveSFURoom(context.Background(), room.ID, p.UserID, p.Username, p)
+	})
+	return h
 }
 
 // SFUJoinPayload is the payload for joining a group call
@@ -226,38 +232,17 @@ func (h *SFUHandler) joinSFU(ctx context.Context, sigCtx *SignalingContext, room
 		h.logger.Error("failed to create initial offer", "error", err)
 	} else {
 		offerSDP = offer
-		// optimization: we include SDP in the response, so we don't need to send it via pubsub
-		// h.sendOfferToParticipant(ctx, sigCtx.UserID, roomID, offer)
-
-		// Flush pending CANDIDATES that might have been buffered during CreateOffer
-		// The `CreateOffer` method in `sfu.go` sets LocalDescription, so `sendICECandidate`
-		// might have buffered some if they fired before SetLocalDescription returned (unlikely given lock?
-		// actually `CreateOffer` uses `pc.SetLocalDescription` internally).
-		// Wait, `sfu.go` `sendOffer` method did the flushing. Since we are NOT calling `sendOffer` (which calls `sendOfferToParticipant`),
-		// we need to make sure we replicate the sidebar effects of `sendOffer` if any.
-		// `SFUParticipant.sendOffer` does: 1. Publish JSON 2. Flush pendingCandidates.
-		// We skipped 1. We MUST do 2.
-
-		// Accessing private field `pendingCandidates` of `SFUParticipant` is not possible directly from here if it wasn't exported.
-		// But we are in `package webrtc`, so we can access it.
-		// Let's create a helper or just do it if we can access the field (it's in the same package).
-		// `participant` is `*SFUParticipant`.
-
-		participant.mu.Lock()
-		candidates := participant.pendingCandidates
-		participant.pendingCandidates = nil
-		participant.mu.Unlock()
-
-		for _, c := range candidates {
-			participant.emitCandidate(ctx, c)
-		}
+		// The initial offer travels inside call.config instead of an sfu.offer event, so
+		// nothing else will ever release the buffered local candidates: do it here, and
+		// candidates gathered from now on are emitted as sfu.candidate right away.
+		participant.releaseCandidates(ctx)
 	}
 
 	// Send track info so frontend can identify remote streams
 	h.sendTrackInfo(ctx, sigCtx.UserID, room)
 
 	// Return SFU config
-	iceServers := h.p2pMgr.GetConfig().GetICEServers()
+	iceServers := h.p2pMgr.GetConfig().GetICEServers(sigCtx.UserID)
 	return &SFUConfigPayload{
 		RoomID:       roomID,
 		ICEServers:   iceServers,
@@ -313,7 +298,7 @@ func (h *SFUHandler) joinP2P(ctx context.Context, sigCtx *SignalingContext, room
 		}
 	}
 
-	iceServers := h.p2pMgr.GetConfig().GetICEServers()
+	iceServers := h.p2pMgr.GetConfig().GetICEServers(sigCtx.UserID)
 	return &SFUConfigPayload{
 		RoomID:       roomID,
 		ICEServers:   iceServers,
@@ -427,32 +412,64 @@ func (h *SFUHandler) HandleSFULeave(ctx context.Context, sigCtx *SignalingContex
 		return &CallError{Code: "invalid_room", Message: "Invalid room ID"}
 	}
 
+	h.leaveSFURoom(ctx, roomID, sigCtx.UserID, sigCtx.Username, nil)
+	return nil
+}
+
+// leaveSFURoom removes a user from an SFU room, notifies the others, records left_at and
+// ends the call in the database once the room is empty. It is idempotent: leaving a room
+// the user is not in does nothing. When expected is non-nil the user is only removed if
+// that exact participant is still the one in the room (guards against stale callbacks).
+func (h *SFUHandler) leaveSFURoom(ctx context.Context, roomID, userID uuid.UUID, username string, expected *SFUParticipant) {
 	room := h.sfu.GetRoom(roomID)
-	if room != nil {
-		// Capture call ID before removing participant
-		callID := room.GetCallID()
+	if room == nil {
+		return
+	}
+	current := room.GetParticipant(userID)
+	if current == nil || (expected != nil && current != expected) {
+		return
+	}
 
-		room.RemoveParticipant(sigCtx.UserID)
+	// Capture call ID before removing participant
+	callID := room.GetCallID()
 
-		// Notify others
-		h.broadcastParticipantLeft(ctx, room, sigCtx)
+	room.RemoveParticipant(userID)
 
-		// Clean up empty room and end call in DB
-		if room.ParticipantCount() == 0 {
-			h.sfu.DeleteRoom(roomID)
+	// Notify others
+	h.broadcastParticipantLeft(ctx, room, &SignalingContext{UserID: userID, Username: username})
 
-			// End the call in the database (mirrors P2P HandleLeave behavior)
-			if callID != uuid.Nil && h.callRepo != nil {
-				h.logger.Info("ending SFU call in database", "call_id", callID, "room_id", roomID)
-				if err := h.callRepo.EndCall(ctx, callID); err != nil {
-					h.logger.Error("failed to end SFU call", "error", err, "call_id", callID)
-				}
+	if callID != uuid.Nil && h.callRepo != nil {
+		if err := h.callRepo.RemoveParticipant(ctx, callID, userID); err != nil {
+			h.logger.Error("failed to record call participant leave", "error", err, "call_id", callID, "user_id", userID)
+		}
+	}
+
+	// Clean up empty room and end call in DB
+	if room.ParticipantCount() == 0 {
+		h.sfu.DeleteRoom(roomID)
+
+		// End the call in the database (mirrors P2P HandleLeave behavior)
+		if callID != uuid.Nil && h.callRepo != nil {
+			h.logger.Info("ending SFU call in database", "call_id", callID, "room_id", roomID)
+			if err := h.callRepo.EndCall(ctx, callID); err != nil {
+				h.logger.Error("failed to end SFU call", "error", err, "call_id", callID)
 			}
 		}
 	}
 
-	h.logger.Info("user left SFU room", "room_id", roomID, "user_id", sigCtx.UserID)
-	return nil
+	h.logger.Info("user left SFU room", "room_id", roomID, "user_id", userID)
+}
+
+// HandleDisconnect removes a user from every SFU room they are in, whether or not their
+// websocket ever subscribed to those rooms (call.join does not require room.join). It runs
+// the normal leave path, so remaining participants are notified, left_at is recorded and
+// the call is ended in the database when the room empties. P2P rooms are handled by
+// CallHandler.HandleDisconnect.
+func (h *SFUHandler) HandleDisconnect(ctx context.Context, userID uuid.UUID, username string) {
+	for _, roomID := range h.sfu.RoomsForUser(userID) {
+		h.logger.Info("cleaning up disconnected user from SFU room", "user_id", userID, "room_id", roomID)
+		h.leaveSFURoom(ctx, roomID, userID, username, nil)
+	}
 }
 
 func (h *SFUHandler) sendAnswerToParticipant(ctx context.Context, userID, roomID uuid.UUID, sdp string) {
