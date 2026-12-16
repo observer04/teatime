@@ -44,6 +44,24 @@ type Hub struct {
 
 	// PubSub subscriptions for room-level events
 	roomSubs map[uuid.UUID]pubsub.Subscription
+
+	// Call cleanup deferred after a user's last socket closed (guarded by mu).
+	// A reconnect within callDisconnectGrace cancels it.
+	pendingCallCleanup  map[uuid.UUID]*pendingCallCleanup
+	callDisconnectGrace time.Duration
+}
+
+// DefaultCallDisconnectGrace is how long a user's call participation survives the loss of
+// their last websocket. Clients reconnect their socket on every access-token refresh, and
+// flaky networks drop sockets too; neither should eject someone from a call in progress.
+const DefaultCallDisconnectGrace = 25 * time.Second
+
+// pendingCallCleanup is a scheduled removal of a user from all call rooms.
+type pendingCallCleanup struct {
+	timer *time.Timer
+	// rooms are the conversation rooms the dropped socket was subscribed to; they are restored
+	// on the replacement socket so it keeps receiving room-level call events (call.ready).
+	rooms []uuid.UUID
 }
 
 // NewHub creates a new Hub
@@ -60,7 +78,17 @@ func NewHub(authService *auth.Service, convRepo *database.ConversationRepository
 		pubsub:         ps,
 		roomSubs:       make(map[uuid.UUID]pubsub.Subscription),
 		logger:         logger,
+
+		pendingCallCleanup:  make(map[uuid.UUID]*pendingCallCleanup),
+		callDisconnectGrace: DefaultCallDisconnectGrace,
 	}
+}
+
+// SetCallDisconnectGrace overrides the reconnect grace period. Zero removes users from calls immediately.
+func (h *Hub) SetCallDisconnectGrace(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.callDisconnectGrace = d
 }
 
 // SetCallHandler sets the WebRTC call handler for processing call events
@@ -118,6 +146,7 @@ func (h *Hub) handleUnregister(client *Client) {
 
 	userID := client.UserID()
 	username := client.Username()
+	lastClientGone := false
 	if userID != uuid.Nil {
 		// Remove from user's client set
 		if clients, ok := h.clients[userID]; ok {
@@ -127,16 +156,7 @@ func (h *Hub) handleUnregister(client *Client) {
 				if len(clients) == 0 {
 					delete(h.clients, userID)
 					// User is now offline - could broadcast presence here
-
-					// Clean up WebRTC participation for this user (Ghost User fix)
-					// This handles unexpected disconnects when the last client for a user disconnects.
-					if h.callHandler != nil {
-						// Assuming HandleDisconnect takes userID and username
-						h.callHandler.HandleDisconnect(context.Background(), userID, username)
-					}
-					// SFU cleanup should also be handled if possible,
-					// but SFU interactions are often room-based and handled by room leave logic.
-					// For P2P Manager, we just added HandleDisconnect.
+					lastClientGone = true
 				}
 			}
 		}
@@ -160,29 +180,19 @@ func (h *Hub) handleUnregister(client *Client) {
 		}
 	}
 
+	// Ghost participant fix: call.join does not require room.join, so a client can be in a call
+	// without ever being in client.rooms. When the user's last socket goes away, schedule their
+	// removal from every call room (SFU and P2P) after a short reconnect grace period. While the
+	// user still has another socket open they remain in the call, which that socket serves.
+	var cleanupNow bool
+	if userID != uuid.Nil && lastClientGone {
+		cleanupNow = h.scheduleCallCleanupLocked(userID, username, roomsForCallCleanup)
+	}
+
 	h.mu.Unlock()
 
-	// Clean up call participation for this user (they might be in active calls)
-	if userID != uuid.Nil {
-		ctx := context.Background()
-		sigCtx := &webrtc.SignalingContext{
-			UserID:   userID,
-			Username: username,
-		}
-
-		for _, roomID := range roomsForCallCleanup {
-			leavePayload := json.RawMessage(`{"room_id":"` + roomID.String() + `"}`)
-
-			// Clean up SFU participation
-			if h.sfuHandler != nil {
-				_ = h.sfuHandler.HandleSFULeave(ctx, sigCtx, leavePayload)
-			}
-
-			// Clean up P2P participation
-			if h.callHandler != nil {
-				_ = h.callHandler.HandleLeave(ctx, sigCtx, leavePayload)
-			}
-		}
+	if cleanupNow {
+		h.runCallCleanup(userID, username)
 	}
 
 	// Unsubscribe from empty rooms (outside lock)
@@ -192,6 +202,90 @@ func (h *Hub) handleUnregister(client *Client) {
 
 	close(client.send)
 	h.logger.Debug("client disconnected", "user_id", userID)
+}
+
+// scheduleCallCleanupLocked arms the deferred call cleanup for a user whose last socket closed.
+// It returns true when the grace period is disabled and the caller must clean up right away.
+// h.mu must be held.
+func (h *Hub) scheduleCallCleanupLocked(userID uuid.UUID, username string, rooms []uuid.UUID) bool {
+	if h.sfuHandler == nil && h.callHandler == nil {
+		return false
+	}
+	if h.callDisconnectGrace <= 0 {
+		return true
+	}
+	if prev, ok := h.pendingCallCleanup[userID]; ok {
+		prev.timer.Stop()
+	}
+
+	entry := &pendingCallCleanup{rooms: rooms}
+	entry.timer = time.AfterFunc(h.callDisconnectGrace, func() {
+		h.mu.Lock()
+		// Only act if this exact cleanup is still pending and the user has not come back.
+		if h.pendingCallCleanup[userID] != entry || len(h.clients[userID]) > 0 {
+			h.mu.Unlock()
+			return
+		}
+		delete(h.pendingCallCleanup, userID)
+		h.mu.Unlock()
+
+		h.runCallCleanup(userID, username)
+	})
+	h.pendingCallCleanup[userID] = entry
+	return false
+}
+
+// runCallCleanup removes a user from every SFU and P2P call room through the normal leave
+// paths: participants are notified, left_at is recorded and the DB call ends once a room empties.
+func (h *Hub) runCallCleanup(userID uuid.UUID, username string) {
+	ctx := context.Background()
+	if h.sfuHandler != nil {
+		h.sfuHandler.HandleDisconnect(ctx, userID, username)
+	}
+	if h.callHandler != nil {
+		h.callHandler.HandleDisconnect(ctx, userID, username)
+	}
+	h.logger.Debug("call cleanup finished for disconnected user", "user_id", userID)
+}
+
+// cancelCallCleanupLocked cancels a pending deferred cleanup after the user reconnected and
+// returns the rooms the previous socket was in. h.mu must be held.
+func (h *Hub) cancelCallCleanupLocked(userID uuid.UUID) []uuid.UUID {
+	entry, ok := h.pendingCallCleanup[userID]
+	if !ok {
+		return nil
+	}
+	entry.timer.Stop()
+	delete(h.pendingCallCleanup, userID)
+	return entry.rooms
+}
+
+// registerUserClient records an authenticated client under its user. If the user was in the
+// grace period after losing their last socket, the pending call cleanup is cancelled and the
+// room subscriptions of the old socket are restored on this one, so it keeps receiving that
+// room's call events (call.ready is delivered per conversation room, not per user).
+func (h *Hub) registerUserClient(client *Client, userID uuid.UUID) {
+	h.mu.Lock()
+	if h.clients[userID] == nil {
+		h.clients[userID] = make(map[*Client]bool)
+	}
+	h.clients[userID][client] = true
+	restore := h.cancelCallCleanupLocked(userID)
+	h.mu.Unlock()
+
+	for _, roomID := range restore {
+		client.JoinRoom(roomID)
+		h.mu.Lock()
+		if h.rooms[roomID] == nil {
+			h.rooms[roomID] = make(map[*Client]bool)
+		}
+		h.rooms[roomID][client] = true
+		h.mu.Unlock()
+		h.subscribeToRoom(roomID)
+	}
+	if len(restore) > 0 {
+		h.logger.Info("reconnected within grace period, call cleanup cancelled", "user_id", userID, "restored_rooms", len(restore))
+	}
 }
 
 // HandleMessage processes incoming WebSocket messages
@@ -261,13 +355,8 @@ func (h *Hub) handleAuth(client *Client, payload json.RawMessage) {
 	// Set user info on client
 	client.SetUser(claims.UserID, claims.Username)
 
-	// Register client to user's connection set
-	h.mu.Lock()
-	if h.clients[claims.UserID] == nil {
-		h.clients[claims.UserID] = make(map[*Client]bool)
-	}
-	h.clients[claims.UserID][client] = true
-	h.mu.Unlock()
+	// Register client to user's connection set (cancels a pending call cleanup on reconnect)
+	h.registerUserClient(client, claims.UserID)
 
 	// Send success
 	msg, _ := NewMessage(EventTypeAuthSuccess, AuthSuccessPayload{
