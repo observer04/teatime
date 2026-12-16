@@ -61,6 +61,7 @@ services:
     restart: unless-stopped
     environment:
       - CADDY_HOST=${CADDY_HOST:-teatime.omm.engineer}
+      - CADDY_ORIGIN_AUTH=${CADDY_ORIGIN_AUTH:-}
     ports:
       - "80:80"
       - "443:443"
