@@ -99,6 +99,7 @@ type SFUParticipant struct {
 
 type TrackInfo struct {
 	ID       string `json:"id"`
+	StreamID string `json:"stream_id,omitempty"`
 	Kind     string `json:"kind"`
 	UserID   string `json:"user_id"`
 	Username string `json:"username"`
@@ -279,6 +280,7 @@ func (r *SFURoom) GetTracks() []TrackInfo {
 		for _, track := range p.remoteTracks {
 			tracks = append(tracks, TrackInfo{
 				ID:       track.ID(), // The REAL WebRTC Track ID
+				StreamID: track.StreamID(),
 				Kind:     track.Kind().String(),
 				UserID:   p.UserID.String(),
 				Username: p.Username,
@@ -415,6 +417,10 @@ func (p *SFUParticipant) handleIncomingTrack(ctx context.Context, remoteTrack *w
 	p.remoteTracks[remoteTrack.ID()] = remoteTrack
 	p.mu.Unlock()
 
+	// Tell everyone who owns which track before the renegotiation offers below reach them, so a
+	// client can attribute the new stream to a user (name, and later removal when they leave).
+	p.room.broadcastTracks(ctx)
+
 	// Forward to others
 	p.room.mu.RLock()
 	for _, other := range p.room.participants {
@@ -427,6 +433,68 @@ func (p *SFUParticipant) handleIncomingTrack(ctx context.Context, remoteTrack *w
 	p.room.mu.RUnlock()
 
 	go p.forwardTrack(ctx, remoteTrack)
+}
+
+// broadcastTracks sends the current track-to-user mapping (sfu.tracks) to every participant.
+// The mapping used to go only to the joiner, so participants already in the room never learned
+// who owned a stream that arrived later.
+func (r *SFURoom) broadcastTracks(ctx context.Context) {
+	payload, err := json.Marshal(SFUTracksPayload{RoomID: r.ID.String(), Tracks: r.GetTracks()})
+	if err != nil {
+		r.logger.Error("failed to marshal track info", "error", err)
+		return
+	}
+
+	r.mu.RLock()
+	targets := make([]uuid.UUID, 0, len(r.participants))
+	var ps pubsub.PubSub
+	for id, p := range r.participants {
+		targets = append(targets, id)
+		ps = p.sfu.pubsub
+	}
+	r.mu.RUnlock()
+
+	for _, id := range targets {
+		topic := pubsub.Topics.User(id.String())
+		_ = ps.Publish(ctx, topic, &pubsub.Message{Topic: topic, Type: EventTypeSFUTracks, Payload: payload})
+	}
+}
+
+// dropSubscriptionsFrom removes every track this participant receives from senderID: the
+// forwarded tracks leave the peer connection (RemoveTrack) and the connection is renegotiated,
+// so the client's transceivers stop and its remote streams end instead of freezing on the last
+// frame after senderID has left.
+func (p *SFUParticipant) dropSubscriptionsFrom(senderID uuid.UUID) {
+	p.mu.Lock()
+	var dropped []*webrtc.TrackLocalStaticRTP
+	for key, id := range p.subscriptions {
+		if id != senderID {
+			continue
+		}
+		if lt, ok := p.localTracks[key]; ok {
+			dropped = append(dropped, lt)
+			delete(p.localTracks, key)
+		}
+		delete(p.subscriptions, key)
+	}
+	p.mu.Unlock()
+
+	if len(dropped) == 0 || p.pc == nil || p.pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+		return
+	}
+
+	for _, sender := range p.pc.GetSenders() {
+		for _, lt := range dropped {
+			if sender.Track() != webrtc.TrackLocal(lt) {
+				continue
+			}
+			if err := p.pc.RemoveTrack(sender); err != nil {
+				p.logger.Error("failed to remove track of departed participant", "error", err, "sender_id", senderID)
+			}
+		}
+	}
+
+	p.processNegotiation(p.ctx)
 }
 
 // AddSubscriber adds a subscriber for a specific track
@@ -826,6 +894,17 @@ func (r *SFURoom) RemoveParticipant(u uuid.UUID) {
 	if ok && p != nil {
 		if err := p.Close(); err != nil {
 			r.logger.Error("failed to close participant", "user_id", u, "error", err)
+		}
+
+		// Everyone who was receiving the leaver's media must drop it and renegotiate.
+		r.mu.RLock()
+		remaining := make([]*SFUParticipant, 0, len(r.participants))
+		for _, other := range r.participants {
+			remaining = append(remaining, other)
+		}
+		r.mu.RUnlock()
+		for _, other := range remaining {
+			other.dropSubscriptionsFrom(u)
 		}
 
 		// Trigger room deletion check if empty

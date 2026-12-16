@@ -513,3 +513,94 @@ func TestSFU_JoinRoom_ReplacesStaleParticipant(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	assert.Same(t, second, room.GetParticipant(userID))
 }
+
+// A subscriber must lose the tracks forwarded from a participant who leaves, and be sent a
+// renegotiation offer for it; otherwise the client keeps a frozen last frame.
+func TestSFURoom_RemoveParticipant_DropsLeaversTracksFromSubscribers(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	sfuInst := NewSFU(&SFUConfig{}, ps, logger)
+
+	roomID, leaverID, stayerID, otherID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ctx := context.Background()
+	_, err := sfuInst.JoinRoom(ctx, roomID, leaverID, "leaver")
+	require.NoError(t, err)
+	stayer, err := sfuInst.JoinRoom(ctx, roomID, stayerID, "stayer")
+	require.NoError(t, err)
+	other, err := sfuInst.JoinRoom(ctx, roomID, otherID, "other")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = stayer.Close(); _ = other.Close() })
+	room := sfuInst.GetRoom(roomID)
+
+	vp8 := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000}
+	subscribe := func(sub *SFUParticipant, from uuid.UUID, trackID string) *webrtc.TrackLocalStaticRTP {
+		lt, err := webrtc.NewTrackLocalStaticRTP(vp8, trackID, "stream-"+from.String())
+		require.NoError(t, err)
+		_, err = sub.pc.AddTrack(lt)
+		require.NoError(t, err)
+		sub.mu.Lock()
+		sub.localTracks[trackKey(from, trackID)] = lt
+		sub.subscriptions[trackKey(from, trackID)] = from
+		sub.mu.Unlock()
+		return lt
+	}
+	leaverTrack := subscribe(stayer, leaverID, "cam")
+	keptTrack := subscribe(stayer, otherID, "cam")
+
+	offers := collectSFUSignals(t, ps, stayerID)
+
+	room.RemoveParticipant(leaverID)
+
+	activeTracks := func() []webrtc.TrackLocal {
+		var tracks []webrtc.TrackLocal
+		for _, s := range stayer.pc.GetSenders() {
+			if s.Track() != nil {
+				tracks = append(tracks, s.Track())
+			}
+		}
+		return tracks
+	}
+	assert.NotContains(t, activeTracks(), webrtc.TrackLocal(leaverTrack), "leaver's track must be removed from the subscriber")
+	assert.Contains(t, activeTracks(), webrtc.TrackLocal(keptTrack), "other participants' tracks stay")
+	stayer.mu.RLock()
+	assert.Len(t, stayer.localTracks, 1)
+	assert.Len(t, stayer.subscriptions, 1)
+	stayer.mu.RUnlock()
+
+	select {
+	case msg := <-offers:
+		assert.Equal(t, "sfu.offer", msg.Type, "subscriber must be renegotiated")
+	case <-time.After(3 * time.Second):
+		t.Fatal("no renegotiation offer sent to the subscriber after the leave")
+	}
+}
+
+// sfu.tracks must reach every participant, not just the joiner, so existing participants can
+// attribute streams that arrive later.
+func TestSFURoom_BroadcastTracks_ReachesEveryParticipant(t *testing.T) {
+	ps := pubsub.NewMemoryPubSub()
+	defer func() { _ = ps.Close() }()
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+	sfuInst := NewSFU(&SFUConfig{}, ps, logger)
+
+	roomID, a, b := uuid.New(), uuid.New(), uuid.New()
+	ctx := context.Background()
+	pa, err := sfuInst.JoinRoom(ctx, roomID, a, "a")
+	require.NoError(t, err)
+	pb, err := sfuInst.JoinRoom(ctx, roomID, b, "b")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pa.Close(); _ = pb.Close() })
+	chA, chB := collectSFUSignals(t, ps, a), collectSFUSignals(t, ps, b)
+
+	sfuInst.GetRoom(roomID).broadcastTracks(ctx)
+
+	for name, ch := range map[string]chan *pubsub.Message{"a": chA, "b": chB} {
+		select {
+		case msg := <-ch:
+			assert.Equal(t, EventTypeSFUTracks, msg.Type, name)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("participant %s did not receive sfu.tracks", name)
+		}
+	}
+}
