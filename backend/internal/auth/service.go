@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -9,6 +10,9 @@ import (
 
 	"github.com/observer/teatime/internal/domain"
 )
+
+// ErrUserLookup indicates the user store could not be queried (transient failure).
+var ErrUserLookup = errors.New("user lookup failed")
 
 // UserRepository interface for auth operations
 type UserRepository interface {
@@ -95,6 +99,23 @@ func (s *Service) LogoutAll(ctx context.Context, userID uuid.UUID) error {
 // ValidateToken validates an access token and returns claims
 func (s *Service) ValidateToken(tokenString string) (*Claims, error) {
 	return s.tokens.ValidateAccessToken(tokenString)
+}
+
+// AuthenticateToken validates an access token and confirms the user it was
+// issued to still exists, so tokens do not outlive account deletion. A missing
+// user yields domain.ErrUserNotFound; other lookup failures wrap ErrUserLookup.
+func (s *Service) AuthenticateToken(ctx context.Context, tokenString string) (*Claims, error) {
+	claims, err := s.tokens.ValidateAccessToken(tokenString)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := s.users.GetByID(ctx, claims.UserID); err != nil {
+		if errors.Is(err, domain.ErrUserNotFound) {
+			return nil, domain.ErrUserNotFound
+		}
+		return nil, fmt.Errorf("%w: %v", ErrUserLookup, err)
+	}
+	return claims, nil
 }
 
 // generateTokenPair creates both access and refresh tokens

@@ -155,7 +155,7 @@ export function GlassMessageInput({
     const validFiles = []
 
     for (const file of files.slice(0, remainingSlots)) {
-      const validation = UploadService.validateFile(file)
+      const validation = UploadService.validateFile(file, undefined, { encrypted: Boolean(prepareAttachment) })
       if (validation.valid) validFiles.push(file)
       else alert(`${file.name}: ${validation.error}`)
     }

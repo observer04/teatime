@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
 
 // AttachmentStatus represents the upload status
 type AttachmentStatus string
@@ -56,4 +60,16 @@ type AttachmentDownloadResponse struct {
 	MimeType     string `json:"mime_type"`
 	SizeBytes    int64  `json:"size_bytes"`
 	DownloadURL  string `json:"download_url"`
+}
+
+// ValidateForMessage checks that the attachment may be attached to a message
+// sent by senderID into conversationID: the sender must be the uploader, the
+// attachment must belong to that conversation, and the upload must be ready.
+func (a *Attachment) ValidateForMessage(senderID, conversationID uuid.UUID) error {
+	if a.UploaderID != senderID.String() ||
+		a.ConversationID != conversationID.String() ||
+		a.Status != AttachmentStatusReady {
+		return ErrAttachmentInvalid
+	}
+	return nil
 }

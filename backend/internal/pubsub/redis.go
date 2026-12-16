@@ -90,7 +90,7 @@ func (ps *RedisPubSub) Publish(ctx context.Context, topic string, msg *Message) 
 
 	subscribers := result.Val()
 	if subscribers == 0 {
-		ps.logger.Warn("no subscribers for topic", "topic", topic, "msg_type", msg.Type)
+		ps.logger.Debug("no subscribers for topic", "topic", topic, "msg_type", msg.Type)
 	} else {
 		ps.logger.Debug("published to topic", "topic", topic, "msg_type", msg.Type, "subscribers", subscribers)
 	}

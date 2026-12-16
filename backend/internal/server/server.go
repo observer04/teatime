@@ -94,8 +94,8 @@ func registerRoutes(mux *http.ServeMux, cfg *config.Config, deps *Dependencies) 
 
 	mux.Handle("GET /auth/me", authMiddleware(http.HandlerFunc(deps.AuthHandler.Me)))
 
-	mux.HandleFunc("GET /users/search", deps.UserHandler.Search)
-	mux.HandleFunc("GET /users/{username}", deps.UserHandler.GetByUsername)
+	mux.Handle("GET /users/search", authMiddleware(http.HandlerFunc(deps.UserHandler.Search)))
+	mux.Handle("GET /users/{username}", authMiddleware(http.HandlerFunc(deps.UserHandler.GetByUsername)))
 	mux.Handle("GET /users/me", authMiddleware(http.HandlerFunc(deps.UserHandler.GetMe)))
 	mux.Handle("PUT /users/me", authMiddleware(http.HandlerFunc(deps.UserHandler.UpdateProfile)))
 	mux.Handle("PATCH /users/me/preferences", authMiddleware(http.HandlerFunc(deps.UserHandler.UpdatePreferences)))

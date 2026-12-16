@@ -682,6 +682,13 @@ func (h *ConversationHandler) SendMessage(w http.ResponseWriter, r *http.Request
 	}
 
 	if err := h.convs.CreateMessage(r.Context(), msg); err != nil {
+		if errors.Is(err, domain.ErrE2EERequired) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+				"error": "direct messages must be end-to-end encrypted",
+				"code":  "e2ee_required",
+			})
+			return
+		}
 		h.logger.Error("create message failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to send message")
 		return

@@ -2,13 +2,19 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
+
+// ErrObjectNotFound is returned by HeadObject when the key does not exist.
+var ErrObjectNotFound = errors.New("object not found")
 
 // R2Storage handles Cloudflare R2 operations using AWS SDK v2
 type R2Storage struct {
@@ -96,4 +102,24 @@ func (r *R2Storage) DeleteObject(ctx context.Context, objectKey string) error {
 	}
 
 	return nil
+}
+
+// HeadObject returns the size in bytes of an object, or ErrObjectNotFound if it does not exist.
+func (r *R2Storage) HeadObject(ctx context.Context, objectKey string) (int64, error) {
+	out, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(r.bucket),
+		Key:    aws.String(objectKey),
+	})
+	if err != nil {
+		var notFound *types.NotFound
+		if errors.As(err, &notFound) {
+			return 0, ErrObjectNotFound
+		}
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NotFound" || apiErr.ErrorCode() == "NoSuchKey") {
+			return 0, ErrObjectNotFound
+		}
+		return 0, fmt.Errorf("failed to head object: %w", err)
+	}
+	return aws.ToInt64(out.ContentLength), nil
 }

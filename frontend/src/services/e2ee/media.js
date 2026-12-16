@@ -48,7 +48,8 @@ export async function encryptAttachmentFile(file) {
   const encryptedFile = new File(
     [ciphertext],
     `tt-${randomUUID()}.ttenc`,
-    { type: file.type || 'application/octet-stream', lastModified: Date.now() },
+    // Ciphertext is opaque: the real MIME type lives only in the encrypted descriptor.
+    { type: 'application/octet-stream', lastModified: Date.now() },
   )
   return { file: encryptedFile, descriptor }
 }

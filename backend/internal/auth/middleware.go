@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -33,8 +34,12 @@ func Middleware(authService *Service) func(http.Handler) http.Handler {
 			}
 
 			// Validate token
-			claims, err := authService.ValidateToken(parts[1])
+			claims, err := authService.AuthenticateToken(r.Context(), parts[1])
 			if err != nil {
+				if errors.Is(err, ErrUserLookup) {
+					http.Error(w, `{"error":"authentication temporarily unavailable"}`, http.StatusServiceUnavailable)
+					return
+				}
 				http.Error(w, `{"error":"invalid or expired token"}`, http.StatusUnauthorized)
 				return
 			}
@@ -56,7 +61,7 @@ func OptionalMiddleware(authService *Service) func(http.Handler) http.Handler {
 			if authHeader != "" {
 				parts := strings.SplitN(authHeader, " ", 2)
 				if len(parts) == 2 && strings.ToLower(parts[0]) == "bearer" {
-					if claims, err := authService.ValidateToken(parts[1]); err == nil {
+					if claims, err := authService.AuthenticateToken(r.Context(), parts[1]); err == nil {
 						ctx := context.WithValue(r.Context(), UserIDKey, claims.UserID)
 						ctx = context.WithValue(ctx, UsernameKey, claims.Username)
 						r = r.WithContext(ctx)

@@ -113,6 +113,7 @@ describe('TeaTime E2EE v1 primitives', () => {
 
     const encrypted = await encryptAttachmentFile(original)
     expect(encrypted.file.name.endsWith('.ttenc')).toBe(true)
+    expect(encrypted.file.type).toBe('application/octet-stream')
     expect(await encrypted.file.text()).not.toContain('voice-note-bytes')
 
     const decrypted = await decryptAttachmentBlob(encrypted.file, encrypted.descriptor)
