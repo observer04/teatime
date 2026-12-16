@@ -24,6 +24,10 @@ class MockWebSocket {
     this.onmessage?.({ data: JSON.stringify({ type, payload }) });
   }
 
+  rawFrame(data) {
+    this.onmessage?.({ data });
+  }
+
   send(data) {
     this.sentMessages.push(JSON.parse(data));
   }
@@ -169,5 +173,62 @@ describe('WebSocketService', () => {
     expect(errorCallback).toHaveBeenCalledWith(expect.objectContaining({
       code: 'invalid_message',
     }));
+  });
+
+  describe('multi-message frames', () => {
+    function openSocket() {
+      wsService.connect('token');
+      const socket = MockWebSocket.instances.at(-1);
+      socket.open();
+      return socket;
+    }
+
+    it('dispatches every newline-delimited message in a frame, in order', () => {
+      const socket = openSocket();
+      const seen = [];
+      wsService.on('call.offer', (p) => seen.push(['offer', p.n]));
+      wsService.on('call.ice_candidate', (p) => seen.push(['ice', p.n]));
+
+      socket.rawFrame([
+        JSON.stringify({ type: 'call.offer', payload: { n: 1 } }),
+        JSON.stringify({ type: 'call.ice_candidate', payload: { n: 2 } }),
+        JSON.stringify({ type: 'call.ice_candidate', payload: { n: 3 } }),
+      ].join('\n'));
+
+      expect(seen).toEqual([['offer', 1], ['ice', 2], ['ice', 3]]);
+    });
+
+    it('ignores blank lines and tolerates a trailing newline', () => {
+      const socket = openSocket();
+      const callback = vi.fn();
+      wsService.on('call.answer', callback);
+
+      socket.rawFrame(`\n${JSON.stringify({ type: 'call.answer', payload: { n: 1 } })}\n\n`);
+
+      expect(callback).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports a malformed line but still delivers the others', () => {
+      const socket = openSocket();
+      const callback = vi.fn();
+      const onError = vi.fn();
+      wsService.on('call.offer', callback);
+      wsService.on('error', onError);
+
+      socket.rawFrame(`not json\n${JSON.stringify({ type: 'call.offer', payload: { n: 1 } })}`);
+
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'invalid_message' }));
+      expect(callback).toHaveBeenCalledTimes(1);
+    });
+
+    it('still handles a single-message frame', () => {
+      const socket = openSocket();
+      const callback = vi.fn();
+      wsService.on('call.offer', callback);
+
+      socket.message('call.offer', { n: 1 });
+
+      expect(callback).toHaveBeenCalledWith({ n: 1 });
+    });
   });
 });

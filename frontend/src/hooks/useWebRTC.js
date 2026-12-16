@@ -514,6 +514,8 @@ export function useWebRTC(userId) {
       hasEverHadParticipants.current = false;
       maxParticipantCount.current = 0;
       ignoreOfferRef.current = false; // Reset glare state
+      processedCandidates.current.clear();
+      pendingCandidates.current.clear();
 
       // Set roomId in both state and ref immediately
       setCallRoomId(roomId);
@@ -1004,7 +1006,10 @@ export function useWebRTC(userId) {
       
       if (callModeRef.current === 'sfu') return; // Only for P2P
 
-      const pc = peerConnections.current.get(payload.from_id);
+      // The offer can outrun our own call.config / participant_joined handling.
+      // Create the connection on demand instead of dropping the offer.
+      const pc = peerConnections.current.get(payload.from_id)
+        || (callRoomIdRef.current ? createPeerConnection(payload.from_id, payload.from_name, false) : null);
       if (!pc) {
         console.error('No peer connection for:', payload.from_id, 'when receiving offer.');
         return;

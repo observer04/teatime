@@ -259,6 +259,16 @@ describe('useWebRTC', () => {
       expect(wsService.send).not.toHaveBeenCalledWith('call.answer', expect.anything());
     }, 15000);
 
+    it('answers an offer that arrives before the peer connection exists', async () => {
+      const { result } = renderHook(() => useWebRTC(LOW));
+      await act(async () => { await result.current.joinCall('room-1', false); });
+      wsService.send.mockClear();
+
+      await act(async () => { await wsCallbacks['call.offer']({ ...glareOffer(HIGH), from_name: 'peer' }); });
+
+      expect(wsService.send).toHaveBeenCalledWith('call.answer', expect.objectContaining({ target_id: HIGH }));
+    }, 15000);
+
     it('keeps applying remote ICE candidates after an offer was ignored', async () => {
       const pc = await joinAloneThenPeerJoins(HIGH, LOW);
       const addSpy = vi.spyOn(pc, 'addIceCandidate');
