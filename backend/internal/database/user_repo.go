@@ -25,7 +25,7 @@ func NewUserRepository(db *DB) *UserRepository {
 func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.User, error) {
 	user := &domain.User{}
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT id, username, email, display_name, avatar_url, 
+		SELECT id, username, email, COALESCE(display_name, ''), COALESCE(avatar_url, ''), 
 		       show_online_status, read_receipts_enabled, last_seen_at,
 		       created_at, updated_at
 		FROM users WHERE id = $1
@@ -45,7 +45,7 @@ func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Use
 func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*domain.User, error) {
 	user := &domain.User{}
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT id, username, email, display_name, avatar_url,
+		SELECT id, username, email, COALESCE(display_name, ''), COALESCE(avatar_url, ''),
 		       show_online_status, read_receipts_enabled, last_seen_at,
 		       created_at, updated_at
 		FROM users WHERE email = $1
@@ -65,7 +65,7 @@ func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*domain.
 func (r *UserRepository) GetByUsername(ctx context.Context, username string) (*domain.User, error) {
 	user := &domain.User{}
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT id, username, email, display_name, avatar_url,
+		SELECT id, username, email, COALESCE(display_name, ''), COALESCE(avatar_url, ''),
 		       show_online_status, read_receipts_enabled, last_seen_at,
 		       created_at, updated_at
 		FROM users WHERE username = $1
@@ -93,7 +93,7 @@ func (r *UserRepository) UsernameExists(ctx context.Context, username string) (b
 // SearchByUsername searches users by username prefix
 func (r *UserRepository) SearchByUsername(ctx context.Context, query string, limit int) ([]domain.User, error) {
 	rows, err := r.db.Pool.Query(ctx, `
-		SELECT id, username, email, display_name, avatar_url, created_at, updated_at
+		SELECT id, username, email, COALESCE(display_name, ''), COALESCE(avatar_url, ''), created_at, updated_at
 		FROM users 
 		WHERE username ILIKE $1 || '%'
 		ORDER BY username
@@ -196,7 +196,7 @@ func (r *UserRepository) RevokeAllUserTokens(ctx context.Context, userID uuid.UU
 func (r *UserRepository) GetUserByOAuthProvider(ctx context.Context, provider, providerUserID string) (*domain.User, error) {
 	user := &domain.User{}
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.email, u.display_name, u.avatar_url, u.created_at, u.updated_at
+		SELECT u.id, u.username, u.email, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, ''), u.created_at, u.updated_at
 		FROM users u
 		INNER JOIN oauth_identities oi ON u.id = oi.user_id
 		WHERE oi.provider = $1 AND oi.provider_user_id = $2

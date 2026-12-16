@@ -2,12 +2,14 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strconv"
 
 	"github.com/observer/teatime/internal/auth"
 	"github.com/observer/teatime/internal/database"
+	"github.com/observer/teatime/internal/domain"
 )
 
 // UserHandler handles user-related endpoints
@@ -88,7 +90,7 @@ func (h *UserHandler) GetByUsername(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.users.GetByUsername(r.Context(), username)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "user not found")
+		h.writeLookupError(w, "get user by username failed", err)
 		return
 	}
 
@@ -137,7 +139,7 @@ func (h *UserHandler) UpdateProfile(w http.ResponseWriter, r *http.Request) {
 	// Get current user
 	user, err := h.users.GetByID(r.Context(), userID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "user not found")
+		h.writeLookupError(w, "get user failed", err, "user_id", userID)
 		return
 	}
 
@@ -173,7 +175,7 @@ func (h *UserHandler) GetMe(w http.ResponseWriter, r *http.Request) {
 
 	user, err := h.users.GetByID(r.Context(), userID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "user not found")
+		h.writeLookupError(w, "get user failed", err, "user_id", userID)
 		return
 	}
 
@@ -218,7 +220,7 @@ func (h *UserHandler) UpdatePreferences(w http.ResponseWriter, r *http.Request) 
 	// Return updated user
 	user, err := h.users.GetByID(r.Context(), userID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "user not found")
+		h.writeLookupError(w, "get user failed", err, "user_id", userID)
 		return
 	}
 
@@ -251,4 +253,15 @@ func (h *UserHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 
 	h.logger.Info("account deleted", "user_id", userID)
 	writeJSON(w, http.StatusOK, map[string]string{"message": "account deleted successfully"})
+}
+
+// writeLookupError logs a failed user lookup and responds 404 only when the
+// user truly does not exist; any other failure is a 500 rather than a silent 404.
+func (h *UserHandler) writeLookupError(w http.ResponseWriter, msg string, err error, args ...any) {
+	if errors.Is(err, domain.ErrUserNotFound) {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	h.logger.Error(msg, append([]any{"error", err}, args...)...)
+	writeError(w, http.StatusInternalServerError, "failed to load user")
 }

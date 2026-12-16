@@ -51,7 +51,7 @@ func (h *OAuthHandlers) HandleGoogleAuth(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	h.logger.Info("redirecting to Google OAuth", "state", state[:8]+"...")
+	h.logger.Info("redirecting to Google OAuth", "state", shortState(state))
 
 	http.Redirect(w, r, authURL, http.StatusTemporaryRedirect)
 }
@@ -70,7 +70,7 @@ func (h *OAuthHandlers) HandleGoogleCallback(w http.ResponseWriter, r *http.Requ
 	// Validate state parameter (CSRF protection)
 	state := r.URL.Query().Get("state")
 	if !h.oauthService.ValidateState(state) {
-		h.logger.Warn("invalid OAuth state", "state", state[:8]+"...")
+		h.logger.Warn("invalid OAuth state", "state", shortState(state))
 		h.redirectWithError(w, r, "Invalid authentication state")
 		return
 	}
@@ -193,6 +193,16 @@ func (h *OAuthHandlers) HandleGoogleCallback(w http.ResponseWriter, r *http.Requ
 	)
 
 	http.Redirect(w, r, redirectURL, http.StatusTemporaryRedirect)
+}
+
+// shortState returns a log-safe prefix of an OAuth state value. State comes from
+// the query string, so it may be missing or shorter than the prefix length.
+func shortState(state string) string {
+	const n = 8
+	if len(state) <= n {
+		return state
+	}
+	return state[:n] + "..."
 }
 
 // redirectWithError redirects to the frontend with an error message
