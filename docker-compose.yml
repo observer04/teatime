@@ -158,7 +158,7 @@ services:
       - "49152-49200:49152-49200/udp"  # WebRTC media relay range
     volumes:
       - ./infra/turnserver.conf:/etc/coturn/turnserver.conf:ro
-    command: ["-c", "/etc/coturn/turnserver.conf", "--static-auth-secret=${TURN_AUTH_SECRET:-dev-only-turn-secret}"]
+    command: ["-c", "/etc/coturn/turnserver.conf", "--static-auth-secret=${TURN_AUTH_SECRET:-dev-only-turn-secret}", "--max-port=49200"]
     networks:
       default:
         aliases:
