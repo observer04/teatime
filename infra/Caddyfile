@@ -1,4 +1,20 @@
 {$CADDY_HOST} {
+    # Security headers (also reach clients through the Cloudflare Worker)
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+
+    # Only accept traffic that came through the Cloudflare Worker, which adds
+    # X-Teatime-Origin-Auth. Disabled while CADDY_ORIGIN_AUTH is unset. ACME
+    # HTTP-01 challenges are answered by Caddy before these routes run.
+    @direct_origin expression `{env.CADDY_ORIGIN_AUTH} != "" && {http.request.header.X-Teatime-Origin-Auth} != {env.CADDY_ORIGIN_AUTH}`
+    handle @direct_origin {
+        respond "Forbidden" 403
+    }
+
     # Proxy API requests (strip /api prefix)
     handle_path /api* {
         reverse_proxy backend:8080

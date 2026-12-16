@@ -21,7 +21,7 @@ export default defineConfig({
   },
   server: {
     // host: '0.0.0.0',
-    allowedHosts: ['app.ommprakash.cloud', 'localhost', '127.0.0.1'],
+    allowedHosts: ['localhost', '127.0.0.1'],
     hmr: {
       // Force the client to connect via standard HTTPS port
       clientPort: 443,
