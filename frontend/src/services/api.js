@@ -100,25 +100,19 @@ class ApiService {
     if (this.refreshPromise) return this.refreshPromise;
 
     this.refreshPromise = (async () => {
-      try {
-        const response = await fetch(`${this.baseURL}/auth/refresh`, {
-          method: 'POST',
-          credentials: 'include',
-          headers: { 'Content-Type': 'application/json' },
-        });
-        const data = await this.parseResponse(response);
+      const response = await fetch(`${this.baseURL}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      const data = await this.parseResponse(response);
 
-        if (!response.ok || !data.access_token || !data.user) {
-          return null;
-        }
-
-        this.setSession(data.access_token, data.user);
-        return data;
-      } catch (error) {
-        // A temporary network failure must not destroy a valid refresh-token
-        // session. Callers can retry when connectivity returns.
-        throw error;
+      if (!response.ok || !data.access_token || !data.user) {
+        return null;
       }
+
+      this.setSession(data.access_token, data.user);
+      return data;
     })().finally(() => {
       this.refreshPromise = null;
     });
