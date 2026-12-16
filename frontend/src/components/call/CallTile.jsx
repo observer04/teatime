@@ -1,7 +1,7 @@
 import React from 'react';
 import { Mic, MicOff, Pin, PinOff, ScreenShare, Loader2 } from 'lucide-react';
 import { initialsOf } from './names';
-import { videoTrackOff } from './trackState';
+import { videoTrackOff, watchTrack } from './trackState';
 
 const VideoPoolContext = React.createContext(null);
 export const VideoPoolProvider = VideoPoolContext.Provider;
@@ -30,7 +30,7 @@ export function AvatarPlaceholder({ name, size = 'lg' }) {
     sm: 'h-9 w-9 text-sm',
   };
   return (
-    <div className="absolute inset-0 flex items-center justify-center bg-gradient-to-br from-blue-500/20 to-purple-500/20">
+    <div className="absolute inset-0 flex items-center justify-center bg-neutral-900 bg-gradient-to-br from-blue-500/20 to-purple-500/20">
       <div className={`flex items-center justify-center rounded-full bg-gradient-to-br ${gradient} font-bold text-white shadow-2xl ${sizes[size]}`}>
         {initialsOf(name)}
       </div>
@@ -38,30 +38,63 @@ export function AvatarPlaceholder({ name, size = 'lg' }) {
   );
 }
 
-/** Re-renders when the stream's video tracks mute, unmute, end, or are added or removed. */
+/**
+ * Whether the stream's video is off, live-updating as its video tracks mute, unmute or end.
+ * Remote tracks are added to a stream without an "addtrack" event, so the subscription is keyed
+ * on the current set of video track ids; the parent re-renders when a new track arrives.
+ */
 function useVideoTrackOff(stream, enabled) {
-  const [, bump] = React.useReducer((n) => n + 1, 0);
-  React.useEffect(() => {
-    if (!enabled || typeof stream?.addEventListener !== 'function') return undefined;
+  const videoIds = enabled ? (stream?.getVideoTracks?.() ?? []).map((t) => t.id ?? '').join('|') : '';
+  const subscribe = React.useCallback((notify) => {
+    if (!enabled || typeof stream?.addEventListener !== 'function') return () => {};
     const cleanups = [];
-    const watch = (track) => {
-      if (typeof track.addEventListener !== 'function') return;
-      ['mute', 'unmute', 'ended'].forEach((type) => {
-        track.addEventListener(type, bump);
-        cleanups.push(() => track.removeEventListener(type, bump));
-      });
-    };
-    stream.getVideoTracks().forEach(watch);
-    const onChange = () => bump();
-    stream.addEventListener('addtrack', onChange);
-    stream.addEventListener('removetrack', onChange);
+    stream.getVideoTracks().forEach((track) => cleanups.push(watchTrack(track, notify)));
+    stream.addEventListener('addtrack', notify);
+    stream.addEventListener('removetrack', notify);
     cleanups.push(() => {
-      stream.removeEventListener('addtrack', onChange);
-      stream.removeEventListener('removetrack', onChange);
+      stream.removeEventListener('addtrack', notify);
+      stream.removeEventListener('removetrack', notify);
     });
     return () => cleanups.forEach((fn) => fn());
-  }, [stream, enabled]);
-  return enabled ? videoTrackOff(stream) : false;
+    // videoIds re-subscribes when the set of video tracks changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stream, enabled, videoIds]);
+  const off = React.useSyncExternalStore(subscribe, () => videoTrackOff(stream));
+  return enabled ? off : false;
+}
+
+/** A camera feed that has produced no new frame for this long is treated as frozen (sender gone or stalled). */
+export const FROZEN_MS = 3000;
+
+/**
+ * True while the tile's <video> has stopped receiving frames, so a participant whose media died
+ * shows the avatar instead of their last frame. Uses requestVideoFrameCallback where available.
+ */
+function useFrozenVideo(pool, tileKey, enabled, stream) {
+  const [frozen, setFrozen] = React.useState(false);
+  React.useEffect(() => {
+    const el = enabled && stream ? pool?.elements.get(tileKey) : null;
+    if (!el || typeof el.requestVideoFrameCallback !== 'function') return undefined;
+    let last = performance.now();
+    let stopped = false;
+    let handle = 0;
+    const onFrame = () => {
+      last = performance.now();
+      setFrozen(false);
+      if (!stopped) handle = el.requestVideoFrameCallback(onFrame);
+    };
+    handle = el.requestVideoFrameCallback(onFrame);
+    const timer = setInterval(() => {
+      if (performance.now() - last > FROZEN_MS) setFrozen(true);
+    }, 1000);
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      el.cancelVideoFrameCallback?.(handle);
+      setFrozen(false);
+    };
+  }, [pool, tileKey, enabled, stream]);
+  return frozen;
 }
 
 /**
@@ -96,7 +129,9 @@ export default function CallTile({
   const mirror = isLocal && !isScreen;
   // A remote video track that is muted or gone means the camera is off: show the avatar, not a frozen frame.
   const trackOff = useVideoTrackOff(stream, !isLocal);
-  const showPlaceholder = (camOff || trackOff) && !isScreen;
+  // A shared screen legitimately sends few frames, so it is never judged frozen.
+  const frozen = useFrozenVideo(pool, tileKey, !isLocal && !isScreen, stream);
+  const showPlaceholder = (camOff || trackOff || frozen) && !isScreen;
 
   React.useLayoutEffect(() => {
     if (!pool || !slotRef.current) return undefined;
@@ -111,8 +146,8 @@ export default function CallTile({
   }, [pool, tileKey, stream]);
 
   React.useLayoutEffect(() => {
-    pool?.style(tileKey, { fit, mirror, hidden: showPlaceholder });
-  }, [pool, tileKey, fit, mirror, showPlaceholder]);
+    pool?.style(tileKey, { fit, mirror, hidden: false });
+  }, [pool, tileKey, fit, mirror]);
 
   const label = [
     name,

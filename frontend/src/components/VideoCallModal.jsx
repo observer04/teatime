@@ -597,14 +597,14 @@ export default function VideoCallModal({
           </button>
         </div>
 
-        {lastLeft && <LeaveToast key={lastLeft.at} name={lastLeft.username} />}
+        {lastLeft && hasRemoteParticipants && <LeaveToast key={lastLeft.at} name={lastLeft.username} />}
 
         {/* Stage area: room for the header above and the control bar below */}
         <div
           className="flex-1 px-3"
           style={{
             paddingTop: 'calc(4.25rem + env(safe-area-inset-top))',
-            paddingBottom: 'calc(6.25rem + env(safe-area-inset-bottom))',
+            paddingBottom: 'calc(7rem + env(safe-area-inset-bottom))',
           }}
         >
           <VideoPoolProvider value={pool}>

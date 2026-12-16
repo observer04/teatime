@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import CallTile, { VideoPoolProvider } from '../call/CallTile';
 import { VideoPool } from '../call/videoPool';
 
@@ -43,10 +43,14 @@ describe('CallTile chrome', () => {
     expect(placeholder.querySelector('[class*="bg-gradient"]')).toBeTruthy();
   });
 
-  it('treats a muted or ended remote video track as camera off, and recovers on unmute', () => {
-    const track = Object.assign(new EventTarget(), { readyState: 'live', muted: true });
+  it('treats a remote video track that went muted, or ended, as camera off, and recovers on unmute', () => {
+    const track = Object.assign(new EventTarget(), { readyState: 'live', muted: false });
     const stream = Object.assign(new EventTarget(), { id: 's', getVideoTracks: () => [track], getTracks: () => [track] });
     renderTile({ stream });
+    expect(screen.queryByTestId('camera-off')).toBeNull();
+
+    track.muted = true;
+    fireEvent(track, new Event('mute'));
     expect(screen.getByTestId('camera-off')).toBeTruthy();
 
     track.muted = false;
@@ -56,6 +60,67 @@ describe('CallTile chrome', () => {
     track.readyState = 'ended';
     fireEvent(track, new Event('ended'));
     expect(screen.getByTestId('camera-off')).toBeTruthy();
+  });
+
+  it('does not trust muted=true alone: Chrome leaves it set on some P2P tracks while frames flow', () => {
+    const track = Object.assign(new EventTarget(), { readyState: 'live', muted: true });
+    const stream = Object.assign(new EventTarget(), { id: 's', getVideoTracks: () => [track], getTracks: () => [track] });
+    renderTile({ stream });
+    expect(screen.queryByTestId('camera-off')).toBeNull();
+  });
+
+  it('follows a video track that joins the stream later without an addtrack event', () => {
+    const tracks = [];
+    const stream = Object.assign(new EventTarget(), { id: 's', getVideoTracks: () => tracks, getTracks: () => tracks });
+    const { update } = renderTile({ stream });
+    expect(screen.getByTestId('camera-off')).toBeTruthy();
+
+    // The parent re-renders when ontrack fires for the new track.
+    const video = Object.assign(new EventTarget(), { id: 'v1', readyState: 'live', muted: false });
+    tracks.push(video);
+    update({ stream });
+    expect(screen.queryByTestId('camera-off')).toBeNull();
+
+    video.muted = true;
+    fireEvent(video, new Event('mute'));
+    expect(screen.getByTestId('camera-off')).toBeTruthy();
+  });
+
+  describe('frozen video', () => {
+    let frameCallback;
+    beforeEach(() => {
+      vi.useFakeTimers();
+      frameCallback = null;
+      window.HTMLVideoElement.prototype.requestVideoFrameCallback = vi.fn((cb) => { frameCallback = cb; return 1; });
+      window.HTMLVideoElement.prototype.cancelVideoFrameCallback = vi.fn();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+      delete window.HTMLVideoElement.prototype.requestVideoFrameCallback;
+      delete window.HTMLVideoElement.prototype.cancelVideoFrameCallback;
+    });
+
+    it('shows the avatar instead of the last frame once frames stop, and the video again when they resume', () => {
+      renderTile({});
+      expect(screen.queryByTestId('camera-off')).toBeNull();
+      act(() => { frameCallback(); vi.advanceTimersByTime(2000); });
+      expect(screen.queryByTestId('camera-off')).toBeNull();
+
+      act(() => { vi.advanceTimersByTime(2500); });
+      expect(screen.getByTestId('camera-off')).toBeTruthy();
+
+      act(() => { frameCallback(); });
+      expect(screen.queryByTestId('camera-off')).toBeNull();
+    });
+
+    it('never judges a shared screen (few frames) or the local camera as frozen', () => {
+      const { update } = renderTile({ isScreen: true });
+      act(() => { vi.advanceTimersByTime(10000); });
+      expect(screen.queryByTestId('camera-off')).toBeNull();
+      update({ isScreen: false, isLocal: true });
+      act(() => { vi.advanceTimersByTime(10000); });
+      expect(screen.queryByTestId('camera-off')).toBeNull();
+    });
   });
 
   it('shows a stream without a video track as camera off', () => {

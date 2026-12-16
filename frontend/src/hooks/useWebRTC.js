@@ -284,9 +284,11 @@ export function useWebRTC(userId) {
 
       setRemoteStreams(prev => {
         // Check if we already have this stream
-        const existing = Object.values(prev).find(v => v.stream?.id === streamId);
-        if (existing) {
-          return prev;
+        const existingKey = Object.keys(prev).find(k => prev[k].stream?.id === streamId);
+        if (existingKey) {
+          // Another track (e.g. the video after the audio) joined a stream we already show; hand
+          // the UI a new entry so it re-reads the stream's tracks.
+          return { ...prev, [existingKey]: { ...prev[existingKey] } };
         }
         
         // For SFU, we store streams by stream ID until we get track info
