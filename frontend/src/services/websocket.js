@@ -91,37 +91,14 @@ class WebSocketService {
     };
 
     socket.onmessage = (event) => {
-      if (this.ws !== socket) return;
-
-      let message;
-      try {
-        message = JSON.parse(event.data);
-      } catch (error) {
-        this.emit('error', { code: 'invalid_message', message: 'Received malformed WebSocket data', cause: error });
-        return;
+      // A frame normally holds one JSON message, but tolerate newline-delimited
+      // batches so a multi-message frame never drops signaling such as an offer.
+      const frame = typeof event.data === 'string' ? event.data : String(event.data);
+      for (const line of frame.split('\n')) {
+        if (this.ws !== socket) return;
+        if (!line.trim()) continue;
+        this.handleFrameLine(socket, line);
       }
-
-      if (message.type === 'auth.success') {
-        this.authenticated = true;
-        this.reconnectAttempts = 0;
-        this.emit('auth.success', message.payload);
-        this.emit('connection', { status: 'connected' });
-
-        for (const conversationId of this.desiredRooms) {
-          this.rawSend('room.join', { conversation_id: conversationId });
-        }
-        return;
-      }
-
-      if (message.type === 'error' && message.payload?.code === 'auth_failed') {
-        this.authenticated = false;
-        this.suppressReconnect = true;
-        this.emit('auth.failed', message.payload);
-        socket.close(4001, 'authentication failed');
-        return;
-      }
-
-      this.emit(message.type, message.payload);
     };
 
     socket.onclose = (event) => {
@@ -146,6 +123,38 @@ class WebSocketService {
     };
 
     return true;
+  }
+
+  handleFrameLine(socket, line) {
+    let message;
+    try {
+      message = JSON.parse(line);
+    } catch (error) {
+      this.emit('error', { code: 'invalid_message', message: 'Received malformed WebSocket data', cause: error });
+      return;
+    }
+
+    if (message.type === 'auth.success') {
+      this.authenticated = true;
+      this.reconnectAttempts = 0;
+      this.emit('auth.success', message.payload);
+      this.emit('connection', { status: 'connected' });
+
+      for (const conversationId of this.desiredRooms) {
+        this.rawSend('room.join', { conversation_id: conversationId });
+      }
+      return;
+    }
+
+    if (message.type === 'error' && message.payload?.code === 'auth_failed') {
+      this.authenticated = false;
+      this.suppressReconnect = true;
+      this.emit('auth.failed', message.payload);
+      socket.close(4001, 'authentication failed');
+      return;
+    }
+
+    this.emit(message.type, message.payload);
   }
 
   scheduleReconnect() {
