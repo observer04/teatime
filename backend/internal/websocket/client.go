@@ -117,6 +117,18 @@ func (c *Client) GetRooms() []uuid.UUID {
 	return rooms
 }
 
+// isUnexpectedReadError reports whether a read error is worth logging. Normal
+// closure (1000), going away (1001), no status (1005) and abnormal closure
+// (1006) are routine browser disconnects.
+func isUnexpectedReadError(err error) bool {
+	return websocket.IsUnexpectedCloseError(err,
+		websocket.CloseNormalClosure,
+		websocket.CloseGoingAway,
+		websocket.CloseNoStatusReceived,
+		websocket.CloseAbnormalClosure,
+	)
+}
+
 // ReadPump pumps messages from the WebSocket connection to the hub
 func (c *Client) ReadPump(ctx context.Context) {
 	defer func() {
@@ -138,7 +150,7 @@ func (c *Client) ReadPump(ctx context.Context) {
 		default:
 			_, message, err := c.conn.ReadMessage()
 			if err != nil {
-				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+				if isUnexpectedReadError(err) {
 					c.logger.Warn("websocket read error", "error", err, "user_id", c.userID)
 				}
 				return

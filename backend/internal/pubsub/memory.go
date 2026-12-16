@@ -47,8 +47,13 @@ func (ps *MemoryPubSub) Publish(ctx context.Context, topic string, msg *Message)
 
 	subs, ok := ps.subscribers[topic]
 	if !ok || len(subs) == 0 {
+		// Publishing with nobody listening is routine (e.g. an offline recipient).
+		var allTopics []string
+		if ps.logger.Enabled(ctx, slog.LevelDebug) {
+			allTopics = ps.listTopics() // read while still holding the lock
+		}
 		ps.mu.RUnlock()
-		ps.logger.Warn("no subscribers for topic", "topic", topic, "msg_type", msg.Type, "all_topics", ps.listTopics())
+		ps.logger.Debug("no subscribers for topic", "topic", topic, "msg_type", msg.Type, "all_topics", allTopics)
 		return nil
 	}
 

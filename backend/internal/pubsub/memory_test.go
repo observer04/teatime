@@ -1,8 +1,11 @@
 package pubsub
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -186,5 +189,27 @@ func TestTopicBuilder(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestMemoryPubSub_NoSubscribersLogsAtDebug(t *testing.T) {
+	var buf bytes.Buffer
+	ps := NewMemoryPubSub()
+	ps.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	defer func() { _ = ps.Close() }()
+
+	if err := ps.Publish(context.Background(), "nobody-home", &Message{Type: "x"}); err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected no log output at INFO level, got %q", buf.String())
+	}
+
+	ps.logger = slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if err := ps.Publish(context.Background(), "nobody-home", &Message{Type: "x"}); err != nil {
+		t.Fatalf("Publish failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "level=DEBUG") || !strings.Contains(buf.String(), "no subscribers for topic") {
+		t.Fatalf("expected DEBUG log, got %q", buf.String())
 	}
 }
