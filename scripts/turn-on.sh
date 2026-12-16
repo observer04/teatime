@@ -1,27 +1,59 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Configuration
-RESOURCE_GROUP="teatime"
-VM_NAME="kettle-vm"
+set -euo pipefail
+
+PROJECT="${GCP_PROJECT_ID:-teatime-eea331}"
+ZONE="${GCP_ZONE:-asia-south1-a}"
+VM_NAME="${GCP_VM_NAME:-teatime-vm}"
+APP_URL="${TEATIME_APP_URL:-https://teatime.omm.engineer}"
+DEPLOY_USER="${DEPLOY_USER:-teatime}"
+
+if ! command -v gcloud >/dev/null 2>&1; then
+  echo "Error: Google Cloud CLI (gcloud) is not installed." >&2
+  exit 1
+fi
+
+if [[ -z "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null)" ]]; then
+  echo "Error: gcloud is not logged in. Run 'gcloud auth login' first." >&2
+  exit 1
+fi
+
+GCLOUD=(gcloud --project "$PROJECT" --quiet)
+
+vm_status() {
+  "${GCLOUD[@]}" compute instances describe "$VM_NAME" \
+    --zone "$ZONE" \
+    --format='value(status)'
+}
 
 echo "================================================================"
 echo "Starting TeaTime Demo Environment"
 echo "================================================================"
 
-# 1. Start the VM
-echo "Starting Virtual Machine '$VM_NAME' in group '$RESOURCE_GROUP'..."
-az vm start --resource-group "$RESOURCE_GROUP" --name "$VM_NAME"
+CURRENT_STATE="$(vm_status)"
+if [[ "$CURRENT_STATE" == "RUNNING" ]]; then
+  echo "Virtual machine '$VM_NAME' is already running."
+else
+  echo "Starting virtual machine '$VM_NAME' in project '$PROJECT' ($ZONE)..."
+  "${GCLOUD[@]}" compute instances start "$VM_NAME" --zone "$ZONE" >/dev/null
+fi
 
-# 2. Get Public IP
-echo "Retrieving Public IP..."
-IP_ADDRESS=$(az vm show --resource-group "$RESOURCE_GROUP" --name "$VM_NAME" --show-details --query publicIps --output tsv)
+FINAL_STATE="$(vm_status)"
+if [[ "$FINAL_STATE" != "RUNNING" ]]; then
+  echo "Error: expected 'RUNNING', got '${FINAL_STATE:-unknown}'." >&2
+  exit 1
+fi
+
+IP_ADDRESS="$("${GCLOUD[@]}" compute instances describe "$VM_NAME" \
+  --zone "$ZONE" \
+  --format='value(networkInterfaces[0].accessConfigs[0].natIP)')"
 
 echo "================================================================"
-echo "✅ Demo Environment Started!"
+echo "Demo Environment Started"
 echo "----------------------------------------------------------------"
-echo "VM Status:    Running (Billing Active)"
+echo "VM Status:    $FINAL_STATE (billing active)"
 echo "Public IP:    $IP_ADDRESS"
-echo "Application:  https://$IP_ADDRESS (or configured domain)"
-echo "SSH Access:   ssh azureuser@$IP_ADDRESS"
+echo "Application:  $APP_URL"
+echo "SSH Access:   ssh $DEPLOY_USER@$IP_ADDRESS"
 echo "================================================================"
-echo "Make sure to run ./scripts/turn-off-demo.sh when finished!"
+echo "Run ./scripts/turn-off.sh when finished."

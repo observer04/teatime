@@ -188,9 +188,9 @@ Run `make help` for the full list of available targets.
 
 ## Deployment
 
-The application is deployed to **Azure** via **GitHub Actions** and is live at [teatime.omm.engineer](https://teatime.omm.engineer).
+The application is deployed to **Google Cloud (Compute Engine)** via **GitHub Actions** and is live at [teatime.omm.engineer](https://teatime.omm.engineer).
 
-The CI/CD pipeline builds and pushes a Docker image on every push to `main`, then deploys the updated container to the Azure host. Caddy handles TLS termination and reverse-proxies both the API and the frontend.
+The CI/CD pipeline builds and pushes a Docker image on every push to `main`, then deploys to the GCP VM (authenticating with Workload Identity Federation, starting the VM if it is stopped). See [DEPLOY.md](DEPLOY.md) for details. Caddy handles TLS termination and reverse-proxies both the API and the frontend.
 
 See the [infra/](infra/) directory for the Coturn TURN server configuration and Caddyfile templates.
 
