@@ -28,16 +28,19 @@ const (
 
 // Client represents a connected WebSocket client
 type Client struct {
-	hub      *Hub
-	conn     *websocket.Conn
-	send     chan []byte
-	userID   uuid.UUID
-	username string
-	rooms    map[uuid.UUID]bool  // conversation IDs this client is subscribed to
-	userSub  pubsub.Subscription // subscription for user-specific events
-	mu       sync.RWMutex
-	logger   *slog.Logger
-	cancel   context.CancelFunc
+	hub       *Hub
+	conn      *websocket.Conn
+	send      chan []byte
+	userID    uuid.UUID
+	username  string
+	rooms     map[uuid.UUID]bool  // conversation IDs this client is subscribed to
+	callRooms map[uuid.UUID]bool  // call rooms this specific socket joined (guarded by mu)
+	diagStart time.Time           // start of the current call.diag rate-limit window (guarded by mu)
+	diagCount int                 // call.diag messages accepted in the current window (guarded by mu)
+	userSub   pubsub.Subscription // subscription for user-specific events
+	mu        sync.RWMutex
+	logger    *slog.Logger
+	cancel    context.CancelFunc
 }
 
 // NewClient creates a new client
@@ -97,6 +100,46 @@ func (c *Client) LeaveRoom(roomID uuid.UUID) {
 	c.mu.Lock()
 	delete(c.rooms, roomID)
 	c.mu.Unlock()
+}
+
+// MarkInCall records that this socket joined the call in roomID. Call signaling is
+// delivered only to the socket that joined, not to every socket of the user.
+func (c *Client) MarkInCall(roomID uuid.UUID) {
+	c.mu.Lock()
+	if c.callRooms == nil {
+		c.callRooms = make(map[uuid.UUID]bool)
+	}
+	c.callRooms[roomID] = true
+	c.mu.Unlock()
+}
+
+// ClearInCall forgets that this socket joined the call in roomID.
+func (c *Client) ClearInCall(roomID uuid.UUID) {
+	c.mu.Lock()
+	delete(c.callRooms, roomID)
+	c.mu.Unlock()
+}
+
+// allowDiag applies the per-socket call.diag rate limit.
+func (c *Client) allowDiag(now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Sub(c.diagStart) >= callDiagWindow {
+		c.diagStart = now
+		c.diagCount = 0
+	}
+	if c.diagCount >= maxCallDiagPerWindow {
+		return false
+	}
+	c.diagCount++
+	return true
+}
+
+// InCall reports whether this socket joined the call in roomID.
+func (c *Client) InCall(roomID uuid.UUID) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.callRooms[roomID]
 }
 
 // IsInRoom checks if client is subscribed to a room
