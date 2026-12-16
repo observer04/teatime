@@ -41,7 +41,7 @@ func NewTokenService(signingKey string) (*TokenService, error) {
 	}
 	return &TokenService{
 		signingKey:      []byte(signingKey),
-		accessTokenTTL:  10 * 24 * time.Hour, // 10 days (increased to reduce frequent re-logins)
+		accessTokenTTL:  60 * time.Minute,    // short-lived; the frontend refreshes transparently via the refresh cookie
 		refreshTokenTTL: 30 * 24 * time.Hour, // 30 days
 	}, nil
 }

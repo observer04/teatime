@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -252,8 +253,14 @@ func (h *Hub) handleAuth(client *Client, payload json.RawMessage) {
 	}
 
 	// Validate token
-	claims, err := h.authService.ValidateToken(p.Token)
+	authCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	claims, err := h.authService.AuthenticateToken(authCtx, p.Token)
+	cancel()
 	if err != nil {
+		if errors.Is(err, auth.ErrUserLookup) {
+			// Transient store failure: the client retries via its refresh flow.
+			h.logger.Error("auth user lookup failed", "error", err)
+		}
 		client.sendError("auth_failed", "Invalid or expired token")
 		return
 	}
@@ -410,11 +417,18 @@ func (h *Hub) handleMessageSend(client *Client, payload json.RawMessage) {
 		CreatedAt:      time.Now(),
 	}
 
-	// Add attachment if provided
+	// Add attachment if provided. The sender must own it, it must belong to this
+	// conversation, and its upload must have completed.
+	var attachment *domain.Attachment
 	if p.AttachmentID != "" {
 		attachmentUUID, err := uuid.Parse(p.AttachmentID)
 		if err != nil {
 			client.sendError("invalid_attachment", "Invalid attachment ID")
+			return
+		}
+		attachment, err = h.attachmentRepo.GetAttachmentByID(ctx, attachmentUUID.String())
+		if err != nil || attachment.ValidateForMessage(userID, convID) != nil {
+			client.sendError("invalid_attachment", "Attachment is not available for this conversation")
 			return
 		}
 		msg.AttachmentID = &attachmentUUID
@@ -422,23 +436,23 @@ func (h *Hub) handleMessageSend(client *Client, payload json.RawMessage) {
 
 	// Save to database
 	if err := h.convRepo.CreateMessage(ctx, msg); err != nil {
+		if errors.Is(err, domain.ErrE2EERequired) {
+			client.sendError("e2ee_required", "Direct messages must be end-to-end encrypted")
+			return
+		}
 		h.logger.Error("failed to save message", "error", err)
 		client.sendError("save_failed", "Failed to save message")
 		return
 	}
 
-	// Fetch attachment details if present
 	var attachmentPayload *AttachmentPayload
-	if msg.AttachmentID != nil {
-		attachment, err := h.attachmentRepo.GetAttachmentByID(ctx, msg.AttachmentID.String())
-		if err == nil {
-			attachmentID, _ := uuid.Parse(attachment.ID)
-			attachmentPayload = &AttachmentPayload{
-				ID:        attachmentID,
-				Filename:  attachment.Filename,
-				MimeType:  attachment.MimeType,
-				SizeBytes: attachment.SizeBytes,
-			}
+	if attachment != nil {
+		attachmentID, _ := uuid.Parse(attachment.ID)
+		attachmentPayload = &AttachmentPayload{
+			ID:        attachmentID,
+			Filename:  attachment.Filename,
+			MimeType:  attachment.MimeType,
+			SizeBytes: attachment.SizeBytes,
 		}
 	}
 

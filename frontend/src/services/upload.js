@@ -1,4 +1,4 @@
-import { API_BASE_URL } from './api'
+import api from './api'
 
 /**
  * Upload service for handling file uploads to R2 via presigned URLs
@@ -9,31 +9,16 @@ export class UploadService {
    * Initialize upload and get presigned URL
    */
   static async initUpload(conversationId, file) {
-    const token = localStorage.getItem('token')
-    if (!token) throw new Error('Not authenticated')
-
-    const response = await fetch(`${API_BASE_URL}/uploads/init`, {
+    // api.request attaches the bearer token and transparently refreshes it on 401.
+    return api.request('/uploads/init', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
       body: JSON.stringify({
         conversation_id: conversationId,
         filename: file.name,
-        mime_type: file.type,
+        mime_type: file.type || 'application/octet-stream',
         size_bytes: file.size,
       }),
     })
-
-    if (!response.ok) {
-      const error = await response.json()
-      throw new Error(error.error || 'Failed to initialize upload')
-    }
-
-    const initData = await response.json()
-    console.log('Init upload response:', initData)
-    return initData
   }
 
   /**
@@ -63,7 +48,7 @@ export class UploadService {
       })
 
       xhr.open('PUT', presignedUrl)
-      xhr.setRequestHeader('Content-Type', file.type)
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream')
       xhr.send(file)
     })
   }
@@ -72,65 +57,17 @@ export class UploadService {
    * Mark upload as complete
    */
   static async completeUpload(attachmentId) {
-    const token = localStorage.getItem('token')
-    if (!token) throw new Error('Not authenticated')
-
-    const response = await fetch(`${API_BASE_URL}/uploads/complete`, {
+    return api.request('/uploads/complete', {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        attachment_id: attachmentId,
-      }),
+      body: JSON.stringify({ attachment_id: attachmentId }),
     })
-
-    if (!response.ok) {
-      const text = await response.text()
-      console.error('Complete upload failed:', text)
-      let errorMessage = 'Failed to complete upload'
-      try {
-        const error = JSON.parse(text)
-        errorMessage = error.error || error.message || errorMessage
-        if (error.details) {
-          console.error('Error details:', error.details)
-        }
-      } catch (_e) {
-        errorMessage = text || `Upload failed with status ${response.status}`
-      }
-      throw new Error(errorMessage)
-    }
-
-    return response.json()
   }
 
   /**
    * Get download URL for attachment
    */
   static async getAttachmentUrl(attachmentId) {
-    const token = localStorage.getItem('token')
-    if (!token) throw new Error('Not authenticated')
-
-    const response = await fetch(`${API_BASE_URL}/attachments/${attachmentId}/url`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-      },
-    })
-
-    if (!response.ok) {
-      const text = await response.text()
-      let errorMessage = 'Failed to get attachment URL'
-      try {
-        const error = JSON.parse(text)
-        errorMessage = error.error || error.message || errorMessage
-      } catch (_e) {
-        errorMessage = text || `Request failed with status ${response.status}`
-      }
-      throw new Error(errorMessage)
-    }
-
-    return response.json()
+    return api.request(`/attachments/${attachmentId}/url`)
   }
 
   /**
@@ -156,7 +93,7 @@ export class UploadService {
   /**
    * Validate file before upload
    */
-  static validateFile(file, maxSizeBytes = 50 * 1024 * 1024) {
+  static validateFile(file, maxSizeBytes = 50 * 1024 * 1024, { encrypted = false } = {}) {
     // 50MB default
     const allowedTypes = [
       'image/',
@@ -175,7 +112,8 @@ export class UploadService {
       }
     }
 
-    const isAllowed = allowedTypes.some((type) => file.type.startsWith(type))
+    // Encrypted uploads are opaque ciphertext, so the plaintext type does not matter.
+    const isAllowed = encrypted || allowedTypes.some((type) => file.type.startsWith(type))
     if (!isAllowed) {
       return {
         valid: false,
