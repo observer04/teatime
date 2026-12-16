@@ -20,3 +20,18 @@ if (!import.meta.env.VITE_API_BASE) {
 if (!import.meta.env.VITE_WS_BASE) {
   import.meta.env.VITE_WS_BASE = 'ws://localhost:8080/ws';
 }
+
+// jsdom's Blob/File lack arrayBuffer() and text(); browsers provide them.
+for (const method of ['arrayBuffer', 'text']) {
+  if (typeof Blob.prototype[method] !== 'function') {
+    Blob.prototype[method] = function read() {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error);
+        if (method === 'text') reader.readAsText(this);
+        else reader.readAsArrayBuffer(this);
+      });
+    };
+  }
+}
