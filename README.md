@@ -1,227 +1,177 @@
-# 🍵 TeaTime
+# TeaTime
 
-TeaTime is a full-stack, production-grade real-time chat application featuring direct messaging, group conversations, file sharing, and WebRTC-based video calls. The backend is written in Go and the frontend in React.
+TeaTime is a realtime chat, calling and screen-sharing web app. It has a WhatsApp-style interface for direct messages and groups, 1:1 and group video calls with screen sharing, file and voice-note sharing, and end-to-end encryption for direct messages. The backend is written in Go and the frontend in React. It runs on a single Google Cloud VM behind a Cloudflare Worker, and it is live at [teatime.omm.engineer](https://teatime.omm.engineer).
 
 ## Features
 
-- **Authentication**: Google OAuth sign-in with JWT access tokens and refresh tokens stored in HttpOnly cookies.
-- **Direct Messages**: Private 1-on-1 conversations.
-- **Group Chat**: Create groups, add or remove members, rename, and archive conversations.
-- **Real-time Messaging**: WebSocket-based instant message delivery with cursor-paginated history and optimistic UI support.
-- **Typing Indicators**: Ephemeral events showing when participants are composing a message.
-- **Message Receipts**: Delivered and read status tracking per message.
-- **File Sharing**: Presigned Cloudflare R2 upload/download URLs so files are transferred directly between the client and object storage without routing through the application server.
-- **Video & Audio Calls**: WebRTC signaling supported by a self-hosted Coturn STUN/TURN server for reliable NAT traversal.
-- **Message Management**: Star, delete, and full-text search across messages.
-- **User Controls**: Profile updates, privacy preferences, user search, and the ability to block or unblock other users.
-- **Interface-Driven PubSub**: A `pubsub.PubSub` interface decouples the message bus from the hub, allowing the in-memory implementation to be swapped for Redis Pub/Sub for horizontal scaling.
-- **API Documentation**: Interactive Swagger UI available at `/swagger/`.
+- **Sign-in**: Google OAuth only, with short-lived JWT access tokens (1 hour) and rotating refresh tokens in `HttpOnly` cookies.
+- **Messaging**: direct messages and group chats over WebSocket with optimistic sending, typing indicators, delivered and read receipts, unread counts, message search, starred messages and message deletion.
+- **Groups**: titles and descriptions, admin and member roles, adding and removing members, promoting and demoting admins, and leaving a group.
+- **Chat management**: archive and unarchive, block and unblock, per-device mute, and a ⋮ menu with Group info or Contact info drawers.
+- **Attachments**: images, video, audio, documents and recorded voice notes, uploaded straight to Cloudflare R2 with presigned URLs and verified on completion.
+- **Calls**: 1:1 calls are peer to peer with perfect negotiation, and group calls go through a pion SFU. Call history and missed calls are kept.
+- **Call layouts**: grid, presentation with a filmstrip, pin and spotlight, a 1:1 picture-in-picture view and an active-speaker ring.
+- **Screen sharing**: desktop browsers can share a screen in any call through `replaceTrack`, capped at 1080p and 15 fps.
+- **NAT traversal**: self-hosted coturn with time-limited credentials minted per user.
+- **End-to-end encryption**: direct messages and their attachments are encrypted in the browser. Group messages are not end-to-end encrypted. See [docs/e2ee-v1.md](docs/e2ee-v1.md).
+
+## Tech stack
+
+| Area | Technology |
+| ---- | ---------- |
+| Backend | Go 1.24, standard library `net/http`, `gorilla/websocket`, `pgx`, `golang-jwt`, `golang.org/x/oauth2`, `swaggo` for the OpenAPI docs |
+| Realtime media | `pion/webrtc` v3 (SFU), browser WebRTC, coturn 4.6 |
+| Frontend | React 19, Vite 7, Tailwind CSS 3, Radix UI primitives, lucide icons, Web Crypto for E2EE |
+| Database | PostgreSQL 16 with SQL migrations applied at backend startup |
+| Pub/sub | In-memory by default, Redis 7 as an optional profile |
+| Object storage | Cloudflare R2 over the S3 API (AWS SDK v2) |
+| Edge and proxy | Cloudflare Worker, Caddy 2 (TLS with Let's Encrypt), nginx for static files |
+| Hosting and CI/CD | Google Compute Engine (one e2-medium VM in asia-south1), Docker Compose, GitHub Actions, GHCR, Workload Identity Federation |
+| Tests | Go `testing`, Vitest with Testing Library and jsdom |
 
 ## Architecture
 
-TeaTime is structured as a **modular monolith** — a single deployable binary with strict internal package boundaries, designed to be split into microservices if needed.
-
-### Backend (Go 1.24)
-
-```
-backend/
-├── cmd/server/          # Application entrypoint
-├── docs/                # Auto-generated Swagger/OpenAPI documentation
-├── internal/
-│   ├── api/             # HTTP handlers (auth, users, conversations, uploads, calls, OAuth)
-│   ├── auth/            # JWT issuance/validation, middleware, and OAuth service
-│   ├── config/          # Environment-based configuration
-│   ├── database/        # PostgreSQL repositories
-│   ├── domain/          # Domain models and sentinel errors
-│   ├── middleware/       # Rate limiting and shared HTTP middleware
-│   ├── pubsub/          # Interface-driven pub/sub (in-memory & Redis implementations)
-│   ├── server/          # HTTP server setup and route registration
-│   ├── storage/         # Cloudflare R2 client (presigned PUT/GET URLs)
-│   ├── webrtc/          # WebRTC call signaling manager
-│   └── websocket/       # WebSocket hub, client lifecycle, and event protocol
-└── migrations/          # SQL migration files
+```mermaid
+flowchart LR
+    Browser["Browser (React SPA)"] -->|"HTTPS, WSS"| Worker["Cloudflare Worker"]
+    Worker --> Caddy["Caddy"]
+    Caddy -->|"/"| FE["nginx (static app)"]
+    Caddy -->|"/api, /ws"| BE["Go backend"]
+    BE --> PG[("Postgres")]
+    BE -->|"presign, HeadObject"| R2[("Cloudflare R2")]
+    Browser -->|"UDP 10000 (SFU media)"| BE
+    Browser -->|"TURN 3478"| TURN["coturn"]
+    Browser -->|"presigned PUT and GET"| R2
 ```
 
-### Frontend (React 18 + Vite)
+The backend is a modular monolith: REST under `/api` (Caddy strips the prefix), a WebSocket at `/ws` for chat events and call signaling, the pion SFU for group calls, and the migration runner. 1:1 calls are peer to peer with TURN as the fallback, group calls are forwarded by the SFU on a single UDP port, and files move directly between the browser and R2. Detailed diagrams are in [docs/architecture.md](docs/architecture.md) and [docs/flows.md](docs/flows.md).
 
-```
-frontend/
-└── src/
-    ├── components/      # React UI components (glassmorphism design)
-    ├── hooks/           # Custom React hooks (auth, WebSocket, WebRTC)
-    ├── services/        # REST API and WebSocket client utilities
-    └── lib/             # Shared utilities
-```
+## Local development
 
-## Quick Start
-
-### Prerequisites
-
-- Docker and Docker Compose
-- Go 1.24+ (for local development without Docker)
-- Node.js 20+ (for frontend development without Docker)
-
-### Development
+Prerequisites are Docker with Compose, plus Go 1.24 and Node.js 20 if you want to run the tests or tooling outside containers.
 
 ```bash
-# Start all services (PostgreSQL, Backend, Frontend, Coturn)
-make dev
-
-# Start with backend hot-reload using Air
-make dev-hot
-
-# Tail all service logs
-make logs
-
-# Tail a specific service
-make logs-backend
-make logs-frontend
-
-# Stop all services
-make dev-down
+make dev           # postgres, backend, frontend (Vite) and coturn via docker-compose.yml
+make dev-hot       # postgres plus the backend under Air hot reload and the frontend
+make logs          # follow all logs (also: logs-backend, logs-frontend, logs-db)
+make dev-down      # stop everything
+make clean         # stop and remove containers, volumes and build artifacts
+make help          # list all targets
 ```
 
-### Service Endpoints
+The stack is then available at these addresses:
 
-| Service           | URL                              |
-| ----------------- | -------------------------------- |
-| Frontend          | http://localhost:5173            |
-| Backend API       | http://localhost:8080            |
-| Swagger UI        | http://localhost:8080/swagger/   |
-| Health check      | http://localhost:8080/healthz    |
-| Readiness check   | http://localhost:8080/readyz     |
+| Service | URL |
+| ------- | --- |
+| Frontend | http://localhost:5173 |
+| Backend API | http://localhost:8080 |
+| Swagger UI | http://localhost:8080/swagger/ |
+| Health and readiness | http://localhost:8080/healthz and http://localhost:8080/readyz |
 
-## API Reference
+The backend creates its schema itself on startup, so no migration command is needed. Redis is optional: start it with `docker compose --profile redis up -d redis` and set `PUBSUB_TYPE=redis`.
 
-The REST API is organized around the following resources. Full interactive documentation — including request/response schemas and a built-in test client — is available at [`/swagger/`](http://localhost:8080/swagger/) when the server is running.
+### Environment variables
 
-| Resource              | Base path                        | Description                                                    |
-| --------------------- | -------------------------------- | -------------------------------------------------------------- |
-| Authentication        | `/auth/`                         | Google OAuth, username setup, token refresh, and logout        |
-| Users                 | `/users/`                        | Profile management, user search, account deletion              |
-| Conversations         | `/conversations/`                | DMs and group chats — create, update, archive, manage members  |
-| Messages              | `/conversations/{id}/messages`   | Send, paginate, search, star, and delete messages              |
-| File Uploads          | `/uploads/`, `/attachments/`     | Presigned R2 upload URLs and attachment download               |
-| Calls                 | `/calls/`                        | Call history and missed call tracking                          |
-| User Blocks           | `/blocks/`                       | Block and unblock users                                        |
-| WebSocket             | `/ws`                            | Real-time event stream (see protocol below)                    |
+Compose reads a `.env` file in the repository root (git-ignored). Nothing is required to boot the stack in development, but sign-in and uploads need their own credentials. Values are never committed.
 
-### Authentication Endpoints
+| Variable | Needed for | Description |
+| -------- | ---------- | ----------- |
+| `GOOGLE_CLIENT_ID` | Sign-in | Google OAuth client ID. Sign-in is enabled only when this and the secret are set |
+| `GOOGLE_CLIENT_SECRET` | Sign-in | Google OAuth client secret |
+| `GOOGLE_REDIRECT_URL` | Sign-in | OAuth callback URL registered with Google, ending in `/auth/google/callback` on the backend |
+| `JWT_SIGNING_KEY` | Production | Secret for signing access tokens, at least 32 characters. Development falls back to an insecure built-in key, production refuses to start without one |
+| `DATABASE_URL` | Backend | Postgres connection string. Compose sets it for the bundled database |
+| `APP_BASE_URL` | Backend | Public URL of the frontend. Used for OAuth redirects and as the allowed CORS and WebSocket origin in production |
+| `API_BASE_URL` | Backend | Public URL of the backend API |
+| `APP_ENV` | Backend | `development` or `production`. Production tightens CORS and WebSocket origin checks |
+| `R2_ACCOUNT_ID` | Uploads | Cloudflare account ID that owns the R2 bucket |
+| `R2_ACCESS_KEY_ID` | Uploads | R2 access key ID |
+| `R2_SECRET_ACCESS_KEY` | Uploads | R2 secret access key |
+| `R2_BUCKET` | Uploads | R2 bucket name. Uploads are disabled when any R2 setting is missing |
+| `ICE_STUN_URLS` | Calls | Comma-separated STUN URLs handed to clients |
+| `ICE_TURN_URLS` | Calls | Comma-separated TURN URLs handed to clients |
+| `TURN_AUTH_SECRET` | Calls | Shared secret that coturn verifies and the backend uses to mint per-user TURN credentials. Compose supplies a development-only default |
+| `TURN_CREDENTIAL_TTL` | Calls | Lifetime of minted TURN credentials as a Go duration |
+| `SFU_PUBLIC_IP` | Group calls | Public IP the SFU advertises in its ICE candidates when the host is behind 1:1 NAT |
+| `SFU_UDP_PORT` | Group calls | Single UDP port shared by every SFU peer connection. Unset means random ports, which is fine on localhost |
+| `PUBSUB_TYPE` | Optional | `memory` (default) or `redis` |
+| `REDIS_URL` | Optional | Redis connection URL, used when `PUBSUB_TYPE` is `redis` |
+| `VITE_API_BASE` | Frontend build | API base URL baked into the frontend bundle |
+| `VITE_WS_BASE` | Frontend build | WebSocket URL baked into the frontend bundle |
 
-| Method | Endpoint                | Description                |
-| ------ | ----------------------- | -------------------------- |
-| GET    | `/auth/google`          | Start Google sign-in       |
-| GET    | `/auth/google/callback` | Complete Google sign-in    |
-| POST   | `/auth/set-username`    | Set username after sign-in |
-| POST   | `/auth/refresh`         | Refresh token              |
-| POST   | `/auth/logout`          | Logout                     |
+When running Google sign-in locally, add the callback URL of your local backend to the authorised redirect URIs of the OAuth client.
 
-## WebSocket Protocol
-
-Connect to `GET /ws` and send an `auth` event immediately after the connection is established.
-
-### Client → Server Events
-
-| Event           | Description                                              |
-| --------------- | -------------------------------------------------------- |
-| `auth`          | Authenticate the connection with a JWT access token      |
-| `room.join`     | Subscribe to a conversation room                         |
-| `room.leave`    | Unsubscribe from a conversation room                     |
-| `message.send`  | Send a message (supports attachment IDs and temp IDs)    |
-| `typing.start`  | Broadcast that you have started typing                   |
-| `typing.stop`   | Broadcast that you have stopped typing                   |
-| `receipt.read`  | Mark a message as read                                   |
-
-### Server → Client Events
-
-| Event                | Description                                          |
-| -------------------- | ---------------------------------------------------- |
-| `auth.success`       | Connection authenticated successfully                |
-| `error`              | Error response with a code and message               |
-| `message.new`        | A new message was delivered to the room              |
-| `message.deleted`    | A message was removed from the room                  |
-| `typing`             | A participant's typing status changed                |
-| `receipt.updated`    | A message receipt status changed (delivered or read) |
-| `presence`           | A user's online/offline status changed               |
-| `room.member_joined` | A new member was added to a group                    |
-| `room.member_left`   | A member left or was removed from a group            |
-| `room.updated`       | Conversation metadata changed (e.g., title)          |
-
-## Configuration
-
-All configuration is supplied via environment variables. Copy the `docker-compose.yml` environment block as a reference and create a `.env` file for local overrides.
-
-| Variable               | Default                               | Description                                      |
-| ---------------------- | ------------------------------------- | ------------------------------------------------ |
-| `SERVER_ADDR`          | `0.0.0.0:8080`                        | Address and port the HTTP server listens on      |
-| `APP_ENV`              | `development`                         | Runtime environment (`development`/`production`) |
-| `DATABASE_URL`         | *(required)*                          | PostgreSQL connection string                     |
-| `JWT_SIGNING_KEY`      | *(required)*                          | Secret key for signing JWTs (min 32 chars)       |
-| `APP_BASE_URL`         | `http://localhost:5173`               | Public URL of the frontend application           |
-| `API_BASE_URL`         | `http://localhost:8080`               | Public URL of the backend API                    |
-| `PUBSUB_TYPE`          | `memory`                              | Message bus type: `memory` or `redis`            |
-| `REDIS_URL`            | `redis://redis:6379`                  | Redis connection URL (required when using Redis) |
-| `ICE_STUN_URLS`        | `stun:stun.l.google.com:19302`        | Comma-separated list of STUN server URLs         |
-| `ICE_TURN_URLS`        |                                       | Comma-separated list of TURN server URLs         |
-| `TURN_AUTH_SECRET`     |                                       | coturn `static-auth-secret`; per-user TURN credentials are minted from it |
-| `TURN_CREDENTIAL_TTL`  | `6h`                                  | Lifetime of minted TURN credentials              |
-| `SFU_PUBLIC_IP`        |                                       | Public IP advertised in SFU ICE candidates (1:1 NAT hosts) |
-| `SFU_UDP_PORT`         |                                       | Single UDP port shared by all SFU peer connections |
-| `R2_ACCOUNT_ID`        |                                       | Cloudflare account ID for R2 storage             |
-| `R2_ACCESS_KEY_ID`     |                                       | R2 access key ID                                 |
-| `R2_SECRET_ACCESS_KEY` |                                       | R2 secret access key                             |
-| `R2_BUCKET`            | `teatime`                             | R2 bucket name                                   |
-| `GOOGLE_CLIENT_ID`     |                                       | Google OAuth client ID (enables OAuth when set)  |
-| `GOOGLE_CLIENT_SECRET` |                                       | Google OAuth client secret                       |
-| `GOOGLE_REDIRECT_URL`  | `{API_BASE_URL}/auth/google/callback` | Google OAuth redirect URI                        |
-
-## Development Commands
+## Testing
 
 ```bash
-make dev        # Start all services (Postgres, Backend, Frontend, Coturn)
-make dev-hot    # Start with hot-reload for the backend (uses Air)
-make dev-down   # Stop all services
-make test       # Run unit tests with race detection
-make lint       # Check formatting (go vet + gofmt)
-make clean      # Remove containers, volumes, and build artifacts
+cd backend && go test ./...       # also: make test (adds -race and coverage)
+cd frontend && npm test           # Vitest, one run
+cd frontend && npm run lint       # ESLint
+make lint                         # go vet and gofmt for the backend
 ```
 
-Run `make help` for the full list of available targets.
+Current results: the backend suite runs 263 tests (including subtests) across 10 packages, and the frontend suite runs 262 tests in 21 files. All pass. Backend CI (lint, test against a Postgres service, build) and Frontend CI (test, lint, build) run on pushes and pull requests that touch their directories.
 
 ## Deployment
 
-The application is deployed to **Google Cloud (Compute Engine)** via **GitHub Actions** and is live at [teatime.omm.engineer](https://teatime.omm.engineer).
+Pushing to `main` triggers the Deploy workflow in GitHub Actions. It builds multi-arch backend and frontend images and pushes them to GHCR, authenticates to Google Cloud with Workload Identity Federation (no stored keys), starts the VM if it is stopped, then deploys over SSH: it copies the compose file, `Caddyfile` and `turnserver.conf`, writes `.env` from GitHub secrets, pulls the images and restarts the stack. The backend applies database migrations when it starts. `scripts/turn-on.sh` and `scripts/turn-off.sh` start and stop the VM with `gcloud`. The Cloudflare Worker in `infra/cloudflare/teatime-proxy/` is deployed separately with wrangler. The full runbook, including secrets, rotation and troubleshooting, is in [docs/deployment.md](docs/deployment.md).
 
-The CI/CD pipeline builds and pushes a Docker image on every push to `main`, then deploys to the GCP VM (authenticating with Workload Identity Federation, starting the VM if it is stopped). See [DEPLOY.md](DEPLOY.md) for details. Caddy handles TLS termination and reverse-proxies both the API and the frontend.
+## Project structure
 
-See the [infra/](infra/) directory for the Coturn TURN server configuration and Caddyfile templates.
+```
+.
+├── backend/
+│   ├── cmd/server/          # entrypoint and composition root
+│   ├── internal/
+│   │   ├── api/             # REST handlers
+│   │   ├── auth/            # JWT, refresh tokens, Google OAuth
+│   │   ├── config/          # environment configuration
+│   │   ├── database/        # pgx repositories and the migration runner
+│   │   ├── domain/          # models and sentinel errors
+│   │   ├── middleware/      # per-user rate limiter (not wired in yet)
+│   │   ├── pubsub/          # in-memory and Redis pub/sub
+│   │   ├── server/          # routes, CORS, logging, recovery
+│   │   ├── storage/         # Cloudflare R2 client
+│   │   ├── webrtc/          # P2P rooms, pion SFU, TURN credentials
+│   │   └── websocket/       # hub, clients and the event protocol
+│   ├── migrations/          # SQL migrations 000001 to 000008
+│   └── docs/                # generated Swagger files
+├── frontend/
+│   ├── src/components/      # chat UI, call UI (call/ holds layouts and tiles)
+│   ├── src/hooks/           # useAuth, useWebSocket, useWebRTC
+│   ├── src/services/        # REST, WebSocket, E2EE, uploads, screen share, call diagnostics
+│   └── nginx.conf           # static serving and cache rules
+├── infra/
+│   ├── Caddyfile            # TLS, origin-auth check, routing
+│   ├── turnserver.conf      # coturn configuration
+│   └── cloudflare/teatime-proxy/   # edge Worker and wrangler config
+├── scripts/                 # turn-on.sh and turn-off.sh (VM start and stop)
+├── docs/                    # architecture, flows, deployment, E2EE
+├── .github/workflows/       # backend.yml, frontend.yml, deploy.yml
+├── docker-compose.yml       # local development stack
+└── docker-compose.prod.yml  # production stack on the VM
+```
 
-## Design Decisions
+## Documentation
 
-### Modular Monolith
+| Document | Contents |
+| -------- | -------- |
+| [docs/architecture.md](docs/architecture.md) | Component, network and port, and backend package diagrams |
+| [docs/flows.md](docs/flows.md) | Sequence diagrams: sign-in, WebSocket, messaging, uploads, calls, screen sharing, deploy |
+| [docs/deployment.md](docs/deployment.md) | Runbook: GCP resources, secrets, deploying, rotation, Worker, R2 CORS, troubleshooting |
+| [docs/e2ee-v1.md](docs/e2ee-v1.md) | End-to-end encryption design and its limits |
+| [frontend/README.md](frontend/README.md) | Frontend layout and scripts |
+| Swagger UI | `/swagger/` on the backend (`/api/swagger/` in production) |
 
-All subsystems (API, WebSocket hub, WebRTC signaling) run in a single binary with strict internal package interfaces. This simplifies deployment on a single VM while keeping the codebase structured for a future microservices split.
+## Known limitations
 
-### Interface-Driven PubSub
-
-The `pubsub.PubSub` interface decouples message fan-out from any specific transport:
-
-- **Development**: An in-memory map-based implementation suitable for a single instance.
-- **Production**: Redis Pub/Sub, enabling multiple backend instances to broadcast messages to all connected WebSocket clients.
-
-Switch between implementations by setting `PUBSUB_TYPE=redis` and providing a valid `REDIS_URL`.
-
-### JWT Token Rotation
-
-Refresh tokens are stored hashed in PostgreSQL and rotated on every use. Reuse of a previously issued refresh token immediately revokes the entire token family, preventing replay attacks without requiring a session store.
-
-### Direct-to-Cloud File Uploads
-
-File transfers bypass the application server entirely. The backend generates a short-lived presigned PUT URL pointing directly to Cloudflare R2; the client uploads the file to object storage and then calls `/uploads/complete` to confirm.
-
-### Self-Hosted TURN (Coturn)
-
-WebRTC requires a TURN relay to function reliably across diverse NAT configurations. Coturn runs as a Docker service alongside the application stack and is included in both the development and production Compose files.
+- The backend is designed to run as a single instance. Call rooms, SFU state and OAuth sign-in state live in process memory. Redis pub/sub only spreads chat and signaling events across instances.
+- Only direct messages and their attachments are end-to-end encrypted. Group messages are stored as plain text, group call media is decrypted at the SFU (there is no SFrame layer), and call encryption is not bound to user identity. E2EE v1 has no forward secrecy and uses trust on first use.
+- Screen sharing is desktop only and shares video without audio. On Linux Wayland the browser needs the matching desktop portal.
+- Per-chat mute is stored in the browser, so it does not follow you between devices.
+- There is no password login and no email or SMS verification. An account is a Google account.
+- Everything runs on one VM, so there is no high availability, and each deploy restarts the stack and ends calls in progress. The Deploy workflow does not wait for CI.
+- The per-user rate limiter exists in the code but is not enabled yet.
 
 ## License
 

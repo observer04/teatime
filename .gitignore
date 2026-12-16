@@ -56,6 +56,8 @@ postgres_data/
 
 *.md
 !README.md
+# Project documentation under docs/ is tracked; planning notes in the repo root stay ignored.
+!docs/*.md
 log.txt
 # ==============================================================================
 # Windows Zone Identifier files (alternate data streams)
