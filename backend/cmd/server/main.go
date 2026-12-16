@@ -21,24 +21,20 @@ import (
 )
 
 func main() {
-	// Structured logging from the start
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	}))
 	slog.SetDefault(logger)
 
-	// Load configuration
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("failed to load config", "error", err)
 		os.Exit(1)
 	}
 
-	// Create context for initialization
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Connect to database
 	db, err := database.New(ctx, cfg.DatabaseURL)
 	if err != nil {
 		slog.Error("failed to connect to database", "error", err)
@@ -52,17 +48,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize repositories
 	userRepo := database.NewUserRepository(db)
 	convRepo := database.NewConversationRepository(db)
 	callRepo := database.NewCallRepository(db)
 	attachmentRepo := database.NewAttachmentRepository(db.Pool)
+	deviceRepo := database.NewDeviceRepository(db)
 
-	// Initialize token service (use a default key for dev if not set)
 	jwtKey := cfg.JWTSigningKey
 	if jwtKey == "" {
 		if cfg.IsDevelopment() {
-			jwtKey = "dev-signing-key-do-not-use-in-production!!" // 44 chars
+			jwtKey = "dev-signing-key-do-not-use-in-production!!"
 			slog.Warn("using default JWT signing key - DO NOT USE IN PRODUCTION")
 		} else {
 			slog.Error("JWT_SIGNING_KEY is required in production")
@@ -76,10 +71,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Initialize auth service
 	authService := auth.NewService(userRepo, tokenService)
 
-	// Initialize OAuth service (optional - only if configured)
 	var oauthService *auth.OAuthService
 	var oauthHandler *api.OAuthHandlers
 	if cfg.OAuthEnabled {
@@ -94,7 +87,6 @@ func main() {
 		slog.Info("Google OAuth not configured - OAuth login disabled")
 	}
 
-	// Initialize R2 storage (optional - skip if not configured)
 	var r2Storage *storage.R2Storage
 	var uploadHandler *api.UploadHandler
 	if cfg.R2AccountID != "" && cfg.R2AccessKeyID != "" && cfg.R2SecretAccessKey != "" && cfg.R2Bucket != "" {
@@ -109,7 +101,6 @@ func main() {
 		slog.Warn("R2 storage not configured - file uploads disabled")
 	}
 
-	// Initialize PubSub (memory for single instance, Redis for horizontal scaling)
 	var ps pubsub.PubSub
 	if cfg.PubSubType == "redis" && cfg.RedisURL != "" {
 		redisPubSub, err := pubsub.NewRedisPubSub(cfg.RedisURL)
@@ -125,16 +116,14 @@ func main() {
 	}
 	defer func() { _ = ps.Close() }()
 
-	// Initialize broadcaster for API handlers to send WebSocket events
 	broadcaster := websocket.NewPubSubBroadcaster(ps)
 
-	// Initialize handlers
 	authHandler := api.NewAuthHandler(authService, logger)
 	userHandler := api.NewUserHandler(userRepo, logger)
+	deviceHandler := api.NewDeviceHandler(deviceRepo, logger)
 	convHandler := api.NewConversationHandler(convRepo, userRepo, broadcaster, logger)
 	apiCallHandler := api.NewCallHandler(callRepo, convRepo, logger)
 
-	// Initialize WebRTC manager
 	webrtcConfig := &webrtc.Config{
 		STUNURLs:     cfg.ICESTUNURLs,
 		TURNURLs:     cfg.ICETURNURLs,
@@ -144,37 +133,35 @@ func main() {
 	webrtcManager := webrtc.NewManager(webrtcConfig, ps, logger)
 	callHandler := webrtc.NewCallHandler(webrtcManager, convRepo, callRepo, ps, logger)
 
-	// Initialize SFU for group calls
 	sfuConfig := &webrtc.SFUConfig{
 		ICEServers: webrtcConfig.GetPionICEServers(),
 	}
 	sfu := webrtc.NewSFU(sfuConfig, ps, logger)
 	sfuHandler := webrtc.NewSFUHandler(sfu, webrtcManager, convRepo, callRepo, ps, logger)
 
-	// Initialize WebSocket hub and handler
 	wsHub := websocket.NewHub(authService, convRepo, userRepo, attachmentRepo, ps, logger)
 	wsHub.SetCallHandler(callHandler)
 	wsHub.SetSFUHandler(sfuHandler)
 	go wsHub.Run(context.Background())
 	wsHandler := websocket.NewHandler(wsHub, logger)
 
-	// Determine static files directory (relative to working dir in dev, configurable in prod)
 	staticDir := "../frontend"
 	if cfg.StaticDir != "" {
 		staticDir = cfg.StaticDir
 	}
 
-	// Create and start server
 	deps := &server.Dependencies{
 		DB:             db,
 		UserRepo:       userRepo,
 		ConvRepo:       convRepo,
 		CallRepo:       callRepo,
 		AttachmentRepo: attachmentRepo,
+		DeviceRepo:     deviceRepo,
 		R2Storage:      r2Storage,
 		AuthService:    authService,
 		AuthHandler:    authHandler,
 		UserHandler:    userHandler,
+		DeviceHandler:  deviceHandler,
 		ConvHandler:    convHandler,
 		CallHandler:    apiCallHandler,
 		UploadHandler:  uploadHandler,
@@ -186,7 +173,6 @@ func main() {
 
 	srv := server.New(cfg, deps)
 
-	// Graceful shutdown setup
 	shutdownCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -198,11 +184,9 @@ func main() {
 		}
 	}()
 
-	// Wait for interrupt
 	<-shutdownCtx.Done()
 	slog.Info("shutting down gracefully...")
 
-	// Give active connections 10 seconds to finish
 	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer timeoutCancel()
 

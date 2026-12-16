@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react"
-import { Mic, Send, Smile, Square } from "lucide-react"
+import { LockKeyhole, Mic, Send, Smile, Square } from "lucide-react"
 import { FileUploadButton, ImageUploadButton } from "./FileUploadButton"
 import { AttachmentList } from "./AttachmentPreview"
 import { UploadService } from "../services/upload"
@@ -7,7 +7,14 @@ import { UploadService } from "../services/upload"
 const QUICK_EMOJIS = ["😀", "😂", "😍", "🥰", "😎", "😭", "👍", "🙏", "🔥", "❤️", "🎉", "☕"]
 const MAX_ATTACHMENTS = 10
 
-export function GlassMessageInput({ onSend, conversationId, disabled = false }) {
+export function GlassMessageInput({
+  onSend,
+  conversationId,
+  disabled = false,
+  prepareAttachment = null,
+  encrypted = false,
+  disabledReason = '',
+}) {
   const [message, setMessage] = useState("")
   const [isFocused, setIsFocused] = useState(false)
   const [attachments, setAttachments] = useState([])
@@ -35,25 +42,35 @@ export function GlassMessageInput({ onSend, conversationId, disabled = false }) 
     try {
       setIsUploading(attachments.length > 0)
 
-      const attachmentIds = await Promise.all(
+      const uploadedAttachments = await Promise.all(
         attachments.map(async (file, index) => {
+          const prepared = prepareAttachment
+            ? await prepareAttachment(file)
+            : { file, descriptor: null }
           const result = await UploadService.uploadFile(
             conversationId,
-            file,
+            prepared.file,
             (progress) => setUploadProgress((previous) => ({ ...previous, [index]: progress })),
           )
-          return result.attachmentId
+          return {
+            attachmentId: result.attachmentId,
+            encryptedDescriptor: prepared.descriptor || null,
+          }
         }),
       )
 
-      if (attachmentIds.length === 0) {
-        await onSend(trimmedMessage, null)
+      if (uploadedAttachments.length === 0) {
+        await onSend(trimmedMessage, null, null)
       } else {
-        // The current backend stores one attachment per message. Send every
-        // selected file rather than silently uploading all but discarding all
-        // except the first. The caption is attached to the first item.
-        for (let index = 0; index < attachmentIds.length; index += 1) {
-          await onSend(index === 0 ? trimmedMessage : "", attachmentIds[index])
+        // The current backend stores one attachment per message. Every selected
+        // file therefore becomes one message; the first carries the caption.
+        for (let index = 0; index < uploadedAttachments.length; index += 1) {
+          const uploaded = uploadedAttachments[index]
+          await onSend(
+            index === 0 ? trimmedMessage : "",
+            uploaded.attachmentId,
+            uploaded.encryptedDescriptor,
+          )
         }
       }
 
@@ -203,6 +220,19 @@ export function GlassMessageInput({ onSend, conversationId, disabled = false }) 
                 {emoji}
               </button>
             ))}
+          </div>
+        )}
+
+        {encrypted && (
+          <div className="mb-2 flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
+            <LockKeyhole className="h-3 w-3" />
+            Messages and attachments are encrypted before leaving this device
+          </div>
+        )}
+
+        {disabled && disabledReason && (
+          <div className="mb-2 text-center text-[11px] text-muted-foreground">
+            {disabledReason}
           </div>
         )}
 
