@@ -1,3 +1,6 @@
 #!/bin/bash
-# Stop the Azure VM to save credits
-az vm deallocate -g "${AZURE_RESOURCE_GROUP:-teatime}" -n "${AZURE_VM_NAME:-kettle-vm}"
+# Stop the GCP VM to save credits (disk and static IP are kept)
+gcloud compute instances stop "${GCP_VM_NAME:-teatime-vm}" \
+  --project "${GCP_PROJECT_ID:-teatime-eea331}" \
+  --zone "${GCP_ZONE:-asia-south1-a}" \
+  --quiet

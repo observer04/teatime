@@ -11,7 +11,7 @@
     }
   ],
   "vars": {
-    "ORIGIN_HOST": "teatime-3f227eb7.centralindia.cloudapp.azure.com"
+    "ORIGIN_HOST": "34-180-10-52.sslip.io"
   },
   "observability": {
     "enabled": true

@@ -1,23 +1,51 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-# Configuration
-RESOURCE_GROUP="teatime"
-VM_NAME="kettle-vm"
+set -euo pipefail
+
+PROJECT="${GCP_PROJECT_ID:-teatime-eea331}"
+ZONE="${GCP_ZONE:-asia-south1-a}"
+VM_NAME="${GCP_VM_NAME:-teatime-vm}"
+
+if ! command -v gcloud >/dev/null 2>&1; then
+  echo "Error: Google Cloud CLI (gcloud) is not installed." >&2
+  exit 1
+fi
+
+if [[ -z "$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null)" ]]; then
+  echo "Error: gcloud is not logged in. Run 'gcloud auth login' first." >&2
+  exit 1
+fi
+
+GCLOUD=(gcloud --project "$PROJECT" --quiet)
+
+vm_status() {
+  "${GCLOUD[@]}" compute instances describe "$VM_NAME" \
+    --zone "$ZONE" \
+    --format='value(status)'
+}
 
 echo "================================================================"
 echo "Stopping TeaTime Demo Environment"
 echo "================================================================"
 
-# 1. Deallocate the VM (Stops Compute Billing due to 'deallocated' state)
-echo "Deallocating Virtual Machine '$VM_NAME'..."
-echo "(This stops compute charges but keeps Disk and Static IP)"
-az vm deallocate --resource-group "$RESOURCE_GROUP" --name "$VM_NAME"
+CURRENT_STATE="$(vm_status)"
+if [[ "$CURRENT_STATE" == "TERMINATED" ]]; then
+  echo "Virtual machine '$VM_NAME' is already stopped."
+else
+  echo "Stopping virtual machine '$VM_NAME' in project '$PROJECT' ($ZONE)..."
+  echo "This stops compute charges but keeps the disk and static IP."
+  "${GCLOUD[@]}" compute instances stop "$VM_NAME" --zone "$ZONE" >/dev/null
+fi
+
+FINAL_STATE="$(vm_status)"
+if [[ "$FINAL_STATE" != "TERMINATED" ]]; then
+  echo "Error: expected 'TERMINATED', got '${FINAL_STATE:-unknown}'." >&2
+  exit 1
+fi
 
 echo "================================================================"
-echo "🛑 Demo Environment Stopped"
+echo "Demo Environment Stopped"
 echo "----------------------------------------------------------------"
-echo "VM Status:    Deallocated (Compute billing paused)"
-echo "Cost Note:    You are still paying for:"
-echo "              - Storage (OS Disk)"
-echo "              - Public IP Address (Standard SKU)"
+echo "VM Status:    $FINAL_STATE (compute billing paused)"
+echo "Cost Note:    The persistent disk and the reserved static IP still incur charges while the VM is stopped."
 echo "================================================================"
