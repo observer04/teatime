@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react"
-import { ArrowLeft, ChevronDown, LockKeyhole, MoreVertical, Phone, Search, ShieldAlert, Users, Video } from "lucide-react"
+import { ArrowLeft, ChevronDown, LockKeyhole, Phone, Search, ShieldAlert, Video } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { ChatHeaderMenu } from "./ChatHeaderMenu"
+import { initialsFor } from "../lib/conversationInfo"
 
 function CallDropdown({ isOpen, onClose, onVideoCall, onAudioCall, buttonRef }) {
   const dropdownRef = useRef(null)
@@ -62,11 +64,12 @@ export function GlassChatHeader({
   memberCount,
   onSearch,
   onBack,
-  onMembersClick,
+  onInfoClick,
+  menuItems = [],
+  onMenuSelect,
   onVideoCall,
   onAudioCall,
   encryptionInfo = null,
-  onEncryptionInfo,
 }) {
   const [showCallDropdown, setShowCallDropdown] = useState(false)
   const callDropdownButtonRef = useRef(null)
@@ -92,14 +95,14 @@ export function GlassChatHeader({
         )}
 
         <button
-          onClick={isChannel ? onMembersClick : onEncryptionInfo}
+          onClick={onInfoClick}
           className="flex items-center gap-3 cursor-pointer hover:bg-secondary/50 rounded-lg p-1.5 -m-1.5 transition-colors text-left min-w-0"
           type="button"
         >
           <Avatar className="w-10 h-10 flex-shrink-0">
             <AvatarImage src={avatar || "/placeholder.svg"} alt={name} />
             <AvatarFallback className="bg-secondary text-secondary-foreground">
-              {name?.split(" ").map((part) => part[0]).join("").slice(0, 2).toUpperCase() || "U"}
+              {initialsFor(name)}
             </AvatarFallback>
           </Avatar>
 
@@ -118,18 +121,6 @@ export function GlassChatHeader({
       </div>
 
       <div className="flex items-center gap-1">
-        {isChannel && (
-          <button
-            onClick={onMembersClick}
-            className="p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
-            aria-label="View members"
-            title="View members"
-            type="button"
-          >
-            <Users className="w-5 h-5" />
-          </button>
-        )}
-
         <div className="relative flex items-center">
           <button
             onClick={onVideoCall}
@@ -169,18 +160,13 @@ export function GlassChatHeader({
           onClick={onSearch}
           className="p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
           aria-label="Search in conversation"
+          title="Search"
           type="button"
         >
           <Search className="w-5 h-5" />
         </button>
 
-        <button
-          className="p-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
-          aria-label="More options"
-          type="button"
-        >
-          <MoreVertical className="w-5 h-5" />
-        </button>
+        {menuItems.length > 0 && <ChatHeaderMenu items={menuItems} onSelect={onMenuSelect} />}
       </div>
     </header>
   )

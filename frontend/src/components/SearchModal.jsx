@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { LockKeyhole, Search, X } from 'lucide-react'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import api from '../services/api'
+import { initialsFor, userDisplayName } from '../lib/conversationInfo'
 
 function formatDate(value) {
   return new Date(value).toLocaleDateString('en-US', {
@@ -128,12 +129,12 @@ export default function SearchModal({
                   type="button"
                 >
                   <Avatar className="h-10 w-10 flex-shrink-0">
-                    <AvatarImage src={message.sender?.avatar_url} alt={message.sender?.username} />
-                    <AvatarFallback>{(message.sender?.username || 'U').slice(0, 2).toUpperCase()}</AvatarFallback>
+                    <AvatarImage src={message.sender?.avatar_url} alt={userDisplayName(message.sender)} />
+                    <AvatarFallback>{initialsFor(userDisplayName(message.sender))}</AvatarFallback>
                   </Avatar>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-sm font-medium">{message.sender?.username || 'Unknown'}</span>
+                      <span className="text-sm font-medium">{userDisplayName(message.sender)}</span>
                       <span className="text-xs text-muted-foreground">{formatDate(message.created_at)}</span>
                     </div>
                     <p className="mt-1 line-clamp-3 text-sm text-foreground">

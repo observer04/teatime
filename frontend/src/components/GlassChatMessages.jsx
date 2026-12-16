@@ -34,7 +34,7 @@ function EncryptionStatus({ encrypted, verified }) {
   )
 }
 
-export function GlassChatMessages({ messages = [], onMessageDeleted, onReply }) {
+export function GlassChatMessages({ messages = [], onMessageDeleted, onReply, showSenderNames = false }) {
   const messagesEndRef = useRef(null)
   const containerRef = useRef(null)
   const [contextMenu, setContextMenu] = useState({ isOpen: false, message: null, position: { x: 0, y: 0 } })
@@ -89,6 +89,10 @@ export function GlassChatMessages({ messages = [], onMessageDeleted, onReply }) 
                 <div className={`absolute top-0 w-3 h-3 overflow-hidden ${message.isOwn ? "-right-1.5" : "-left-1.5"}`}>
                   <div className={`w-4 h-4 transform rotate-45 ${message.isOwn ? "bg-primary -translate-x-2" : "bg-card translate-x-2"}`} />
                 </div>
+              )}
+
+              {showSenderNames && !message.isOwn && !grouped && (
+                <div className="px-3 pt-1.5 text-xs font-medium text-primary truncate">{message.sender?.name}</div>
               )}
 
               {message.attachment && (
