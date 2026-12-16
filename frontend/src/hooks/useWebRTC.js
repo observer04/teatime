@@ -1,6 +1,6 @@
 import React from 'react';
 import wsService from '../services/websocket';
-import { attachPeerDiagnostics, sendCallDiag, describeError } from '../services/callDiag';
+import { attachPeerDiagnostics, attachSfuDiagnostics, sendCallDiag, describeError } from '../services/callDiag';
 import { createScreenShare, isScreenShareSupported } from '../services/screenShare';
 import { watchStreamEnd } from './streamWatch';
 import { LOCAL_LEVEL_KEY } from '../components/call/names';
@@ -145,6 +145,7 @@ export function useWebRTC(userId) {
   const sfuPendingCandidates = React.useRef([]);
   // sfu.tracks can arrive before the matching ontrack, so keep what it told us.
   const sfuTrackInfo = React.useRef(new Map());
+  const sfuDiag = React.useRef(null); // call.diag reporter (and stats timer) for the SFU connection
   // Streams whose end-of-life listeners are already attached, and how to detach them.
   const streamWatchers = React.useRef(new Map());
   const remoteStreamsRef = React.useRef({});
@@ -224,6 +225,9 @@ export function useWebRTC(userId) {
 
   // Close SFU connection
   const closeSFUConnection = React.useCallback(() => {
+    // Final stats read starts before close(); this also stops the periodic stats timer.
+    sfuDiag.current?.finish();
+    sfuDiag.current = null;
     if (sfuConnection.current) {
       sfuConnection.current.close();
       sfuConnection.current = null;
@@ -244,6 +248,9 @@ export function useWebRTC(userId) {
     const currentIceServers = iceServersRef.current;
     const pc = new RTCPeerConnection({ iceServers: currentIceServers });
     sfuConnection.current = pc;
+    sfuDiag.current?.finish();
+    sfuDiag.current = attachSfuDiagnostics(pc, () => callRoomIdRef.current);
+    const diag = sfuDiag.current;
 
     // Add local tracks to connection
     const streamToUse = stream || localStreamRef.current;
@@ -259,6 +266,7 @@ export function useWebRTC(userId) {
     // Handle ICE candidates - send to server using ref
     pc.onicecandidate = (event) => {
       if (event.candidate) {
+        diag.localCandidate(event.candidate);
         const roomId = callRoomIdRef.current;
         if (roomId) {
           wsService.send('sfu.candidate', {
@@ -281,6 +289,7 @@ export function useWebRTC(userId) {
       // sfu.tracks may already have told us who owns this stream.
       const known = sfuTrackInfo.current.get(`stream:${streamId}`)
         || sfuTrackInfo.current.get(`track:${event.track.id}`);
+      diag.trackAdded(event.track, stream, known?.userId);
 
       setRemoteStreams(prev => {
         // Check if we already have this stream
@@ -1420,6 +1429,7 @@ export function useWebRTC(userId) {
         });
       } catch (err) {
         console.error('Failed to handle SFU offer:', err);
+        sfuDiag.current?.error('handleSFUOffer', err);
       }
     };
 
@@ -1457,6 +1467,7 @@ export function useWebRTC(userId) {
         }
       } catch (err) {
         console.error('Error handling SFU answer:', err);
+        sfuDiag.current?.error('handleSFUAnswer', err);
       }
     };
 
@@ -1472,12 +1483,14 @@ export function useWebRTC(userId) {
       const candidate = typeof payload.candidate === 'string' 
         ? JSON.parse(payload.candidate) 
         : payload.candidate;
-      
+      if (candidate) sfuDiag.current?.remoteCandidate(candidate);
+
       if (pc && pc.remoteDescription) {
         try {
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch (err) {
           console.error('Failed to add SFU ICE candidate:', err);
+          sfuDiag.current?.error('addIceCandidate', err);
         }
       } else {
         // Queue the candidate for later
@@ -1736,6 +1749,9 @@ export function useWebRTC(userId) {
       }
 
       screenShareRef.current?.dispose();
+      // Stops the SFU stats timer (and sends the last stats) before the connection goes away.
+      sfuDiag.current?.finish();
+      sfuDiag.current = null;
 
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach(track => {

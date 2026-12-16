@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { createScreenShare, isScreenShareSupported } from '../screenShare';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createScreenShare, isScreenShareSupported, SCREEN_VIDEO_CONSTRAINTS } from '../screenShare';
 
 function makeTrack(kind = 'video', extra = {}) {
   return {
@@ -208,6 +208,78 @@ describe('createScreenShare', () => {
     controller.dispose();
     await expect(start).resolves.toEqual({ status: 'cancelled' });
     expect(gdm).not.toHaveBeenCalled();
+  });
+});
+
+describe('createScreenShare capture caps', () => {
+  const originalDescriptor = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+  afterEach(() => {
+    if (originalDescriptor) Object.defineProperty(navigator, 'mediaDevices', originalDescriptor);
+    else delete navigator.mediaDevices;
+  });
+
+  it('asks the browser for at most 1920x1080 at 15 fps by default and sets contentHint', async () => {
+    const screen = makeTrack('video', { applyConstraints: vi.fn() });
+    const stream = { id: 'screen', getTracks: () => [screen], getVideoTracks: () => [screen] };
+    const getDisplayMedia = vi.fn().mockResolvedValue(stream);
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getDisplayMedia }, configurable: true, writable: true });
+    const camera = makeTrack('video');
+    const controller = createScreenShare({
+      getVideoSenders: () => [makeSender(camera)],
+      getCameraTrack: () => camera,
+      onChange: vi.fn(),
+      diag: vi.fn(),
+    });
+
+    await expect(controller.start()).resolves.toEqual({ status: 'started' });
+
+    expect(getDisplayMedia).toHaveBeenCalledWith({
+      video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { max: 15 } },
+      audio: false,
+    });
+    expect(screen.contentHint).toBe('detail');
+    expect(screen.applyConstraints).not.toHaveBeenCalled();
+  });
+
+  it('re-applies the caps when the browser ignored them, and tolerates applyConstraints failing', async () => {
+    const big = makeTrack('video', {
+      getSettings: () => ({ width: 3840, height: 2160, frameRate: 30 }),
+      applyConstraints: vi.fn().mockRejectedValue(new Error('OverconstrainedError')),
+    });
+    const stream = { id: 'screen', getTracks: () => [big], getVideoTracks: () => [big] };
+    const { controller, onChange } = setup({ getDisplayMedia: vi.fn().mockResolvedValue(stream) });
+
+    await expect(controller.start()).resolves.toEqual({ status: 'started' });
+
+    expect(big.applyConstraints).toHaveBeenCalledWith(SCREEN_VIDEO_CONSTRAINTS);
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ active: true }));
+  });
+
+  it('caps the sender bitrate while sharing and restores it on stop', async () => {
+    const camera = makeTrack('video');
+    const sender = makeSender(camera);
+    const params = { encodings: [{ maxBitrate: 900_000 }] };
+    sender.getParameters = vi.fn(() => params);
+    sender.setParameters = vi.fn(async () => {});
+    const { controller } = setup({ senders: [sender], camera });
+
+    await controller.start();
+    expect(sender.setParameters).toHaveBeenLastCalledWith(expect.objectContaining({ encodings: [{ maxBitrate: 2_500_000 }] }));
+
+    await controller.stop();
+    expect(sender.setParameters).toHaveBeenCalledTimes(2);
+    expect(params.encodings[0].maxBitrate).toBe(900_000);
+  });
+
+  it('still shares when setParameters is unsupported or throws', async () => {
+    const camera = makeTrack('video');
+    const sender = makeSender(camera);
+    sender.getParameters = vi.fn(() => ({ encodings: [{}] }));
+    sender.setParameters = vi.fn().mockRejectedValue(new Error('nope'));
+    const { controller } = setup({ senders: [sender], camera });
+
+    await expect(controller.start()).resolves.toEqual({ status: 'started' });
+    await expect(controller.stop()).resolves.toEqual({ status: 'stopped' });
   });
 });
 
