@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path"
@@ -15,10 +17,18 @@ import (
 	"github.com/observer/teatime/internal/storage"
 )
 
+// objectStore is the subset of object storage the upload handler needs.
+type objectStore interface {
+	GeneratePresignedPutURL(ctx context.Context, objectKey string, contentType string, expiryDuration time.Duration) (string, error)
+	GeneratePresignedGetURL(ctx context.Context, objectKey string, expiryDuration time.Duration) (string, error)
+	HeadObject(ctx context.Context, objectKey string) (int64, error)
+	DeleteObject(ctx context.Context, objectKey string) error
+}
+
 type UploadHandler struct {
 	attachmentRepo   *database.AttachmentRepository
 	conversationRepo *database.ConversationRepository
-	r2Storage        *storage.R2Storage
+	r2Storage        objectStore
 	maxUploadBytes   int64
 	allowedMimeTypes []string
 	r2Bucket         string
@@ -43,6 +53,9 @@ func NewUploadHandler(
 			"application/msword",
 			"application/vnd.openxmlformats-officedocument",
 			"text/plain",
+			// E2EE attachments are uploaded as opaque ciphertext (.ttenc); the real
+			// type travels inside the encrypted message payload.
+			"application/octet-stream",
 		},
 	}
 }
@@ -79,6 +92,10 @@ func (h *UploadHandler) InitUpload(w http.ResponseWriter, r *http.Request) {
 
 	req.Filename = strings.TrimSpace(req.Filename)
 	req.MimeType = strings.ToLower(strings.TrimSpace(req.MimeType))
+	if req.MimeType == "" {
+		// Browsers report an empty type for unknown files; store them as opaque bytes.
+		req.MimeType = "application/octet-stream"
+	}
 	if req.ConversationID == "" || req.Filename == "" || req.MimeType == "" || req.SizeBytes <= 0 {
 		writeError(w, http.StatusBadRequest, "missing required fields")
 		return
@@ -208,6 +225,22 @@ func (h *UploadHandler) CompleteUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := verifyUploadedObject(ctx, h.r2Storage, attachment); err != nil {
+		switch {
+		case errors.Is(err, errUploadMissing):
+			writeError(w, http.StatusConflict, "uploaded file not found in storage")
+		case errors.Is(err, errUploadSizeMismatch):
+			// The stored object can never match the declared size; fail the attachment
+			// and drop the object so it cannot be reused.
+			_ = h.attachmentRepo.MarkAttachmentError(ctx, req.AttachmentID)
+			_ = h.r2Storage.DeleteObject(ctx, attachment.ObjectKey)
+			writeError(w, http.StatusBadRequest, "uploaded file size does not match declared size")
+		default:
+			writeError(w, http.StatusBadGateway, "failed to verify uploaded file")
+		}
+		return
+	}
+
 	if err := h.attachmentRepo.MarkAttachmentReady(ctx, req.AttachmentID, req.SHA256); err != nil {
 		writeError(w, http.StatusConflict, "attachment could not be completed")
 		return
@@ -299,4 +332,24 @@ func (h *UploadHandler) isMimeTypeAllowed(mimeType string) bool {
 func (h *UploadHandler) generateObjectKey(conversationID, attachmentID, filename string) string {
 	extension := strings.ToLower(path.Ext(filename))
 	return fmt.Sprintf("conv/%s/%s%s", conversationID, attachmentID, extension)
+}
+
+var (
+	errUploadMissing      = errors.New("uploaded object not found")
+	errUploadSizeMismatch = errors.New("uploaded object size mismatch")
+)
+
+// verifyUploadedObject confirms the object exists in storage and has the size declared at init.
+func verifyUploadedObject(ctx context.Context, store objectStore, attachment *domain.Attachment) error {
+	size, err := store.HeadObject(ctx, attachment.ObjectKey)
+	if err != nil {
+		if errors.Is(err, storage.ErrObjectNotFound) {
+			return errUploadMissing
+		}
+		return err
+	}
+	if size != attachment.SizeBytes {
+		return errUploadSizeMismatch
+	}
+	return nil
 }
