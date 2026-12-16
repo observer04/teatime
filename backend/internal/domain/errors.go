@@ -20,6 +20,10 @@ var (
 	// Message errors
 	ErrMessageNotFound = errors.New("message not found")
 	ErrEmptyMessage    = errors.New("message cannot be empty")
+	ErrE2EERequired    = errors.New("direct messages require a TeaTime E2EE envelope")
+
+	// Attachment errors
+	ErrAttachmentInvalid = errors.New("attachment cannot be used in this message")
 
 	// Device / E2EE errors
 	ErrDeviceNotFound    = errors.New("device not found")

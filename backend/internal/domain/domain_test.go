@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -158,4 +159,28 @@ func TestConversationType_Values(t *testing.T) {
 func TestMemberRole_Values(t *testing.T) {
 	assert.Equal(t, MemberRole("member"), MemberRoleMember)
 	assert.Equal(t, MemberRole("admin"), MemberRoleAdmin)
+}
+
+func TestAttachmentValidateForMessage(t *testing.T) {
+	sender, other, conv, otherConv := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	ready := func() *Attachment {
+		return &Attachment{UploaderID: sender.String(), ConversationID: conv.String(), Status: AttachmentStatusReady}
+	}
+
+	if err := ready().ValidateForMessage(sender, conv); err != nil {
+		t.Fatalf("valid attachment rejected: %v", err)
+	}
+	if err := ready().ValidateForMessage(other, conv); !errors.Is(err, ErrAttachmentInvalid) {
+		t.Fatalf("other uploader: err = %v", err)
+	}
+	if err := ready().ValidateForMessage(sender, otherConv); !errors.Is(err, ErrAttachmentInvalid) {
+		t.Fatalf("other conversation: err = %v", err)
+	}
+	for _, status := range []AttachmentStatus{AttachmentStatusUploading, AttachmentStatusError} {
+		a := ready()
+		a.Status = status
+		if err := a.ValidateForMessage(sender, conv); !errors.Is(err, ErrAttachmentInvalid) {
+			t.Fatalf("status %q: err = %v", status, err)
+		}
+	}
 }

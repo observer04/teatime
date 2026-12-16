@@ -3,10 +3,12 @@ package database
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/observer/teatime/internal/domain"
 )
 
@@ -74,7 +76,7 @@ func (r *ConversationRepository) GetByID(ctx context.Context, id uuid.UUID) (*do
 	// Fetch members with user info
 	rows, err := r.db.Pool.Query(ctx, `
 		SELECT cm.conversation_id, cm.user_id, cm.role, cm.joined_at,
-		       u.id, u.username, u.display_name, u.avatar_url
+		       u.id, u.username, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, '')
 		FROM conversation_members cm
 		JOIN users u ON u.id = cm.user_id
 		WHERE cm.conversation_id = $1
@@ -229,6 +231,7 @@ func (r *ConversationRepository) CreateMessage(ctx context.Context, msg *domain.
 		INSERT INTO messages (id, conversation_id, sender_id, body_text, attachment_id, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
 	`, msg.ID, msg.ConversationID, msg.SenderID, msg.BodyText, msg.AttachmentID, msg.CreatedAt)
+	err = translateMessageInsertError(err)
 
 	if err == nil {
 		// Update conversation's updated_at
@@ -700,7 +703,7 @@ func (r *ConversationRepository) GetUserConversationsWithDetails(ctx context.Con
 func (r *ConversationRepository) GetOtherDMUser(ctx context.Context, convID, userID uuid.UUID) (*domain.PublicUser, error) {
 	var user domain.PublicUser
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT u.id, u.username, u.display_name, u.avatar_url
+		SELECT u.id, u.username, COALESCE(u.display_name, ''), COALESCE(u.avatar_url, '')
 		FROM conversation_members cm
 		JOIN users u ON u.id = cm.user_id
 		WHERE cm.conversation_id = $1 AND cm.user_id != $2
@@ -926,4 +929,14 @@ func (r *ConversationRepository) GetMessageReceiptStatuses(ctx context.Context, 
 		}
 	}
 	return result, rows.Err()
+}
+
+// translateMessageInsertError maps the DM encryption trigger's check violation
+// (SQLSTATE 23514) to domain.ErrE2EERequired; other errors pass through.
+func translateMessageInsertError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23514" && strings.Contains(pgErr.Message, "E2EE envelope") {
+		return domain.ErrE2EERequired
+	}
+	return err
 }
