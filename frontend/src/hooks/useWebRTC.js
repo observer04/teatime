@@ -1,6 +1,7 @@
 import React from 'react';
 import wsService from '../services/websocket';
 import { attachPeerDiagnostics, sendCallDiag, describeError } from '../services/callDiag';
+import { createScreenShare, isScreenShareSupported } from '../services/screenShare';
 
 // ICE configuration will be received from server
 const DEFAULT_ICE_CONFIG = {
@@ -52,6 +53,20 @@ export function flushOutbox(outbox) {
 }
 
 /**
+ * Tell the others (P2P and SFU rooms alike) that we started or stopped sharing our screen. This
+ * rides on call.mute_update so no new backend message type is needed.
+ */
+export function announceScreenSharing(roomId, active) {
+  if (!roomId) return false;
+  return wsService.send('call.mute_update', {
+    room_id: roomId,
+    kind: 'screen',
+    muted: false,
+    screen_sharing: Boolean(active)
+  });
+}
+
+/**
  * Custom hook for WebRTC video/audio calls
  * Supports both P2P mesh (1:1 calls) and SFU (group calls)
  */
@@ -67,6 +82,8 @@ export function useWebRTC(userId) {
   const [iceServers, setIceServers] = React.useState(DEFAULT_ICE_CONFIG.iceServers);
   const [error, setError] = React.useState(null);
   const [callState, setCallState] = React.useState('idle'); // idle, connecting, connected, reconnecting
+  const [isScreenSharing, setIsScreenSharing] = React.useState(false);
+  const [screenStream, setScreenStream] = React.useState(null);
   
   // Incoming call state
   const [incomingCall, setIncomingCall] = React.useState(null); // { callId, conversationId, caller, callType, isGroup, conversationName }
@@ -121,6 +138,39 @@ export function useWebRTC(userId) {
   const sfuConnection = React.useRef(null);
   const sfuPendingCandidates = React.useRef([]);
 
+  // Screen sharing swaps the outgoing video track with replaceTrack; the controller serializes
+  // start/stop and reads everything it needs through refs so it can be created once.
+  const screenTrackRef = React.useRef(null);
+  const isScreenSharingRef = React.useRef(false);
+  const screenShareRef = React.useRef(null);
+  if (!screenShareRef.current) {
+    screenShareRef.current = createScreenShare({
+      getVideoSenders: () => {
+        const pcs = callModeRef.current === 'sfu'
+          ? [sfuConnection.current]
+          : Array.from(peerConnections.current.values());
+        return pcs
+          .filter(Boolean)
+          .flatMap((pc) => pc.getSenders().filter((sender) => sender.track?.kind === 'video'));
+      },
+      getCameraTrack: () => localStreamRef.current?.getVideoTracks()[0] || null,
+      diag: (event, data) => sendCallDiag(callRoomIdRef.current, event, data),
+      onChange: ({ active, stream, track, reason }) => {
+        screenTrackRef.current = track || null;
+        isScreenSharingRef.current = active;
+        setIsScreenSharing(active);
+        setScreenStream(stream || null);
+        // Leaving already told the room; a mute update after call.leave would be rejected.
+        if (reason !== 'leave') announceScreenSharing(callRoomIdRef.current, active);
+      },
+    });
+  }
+
+  // A track that goes out on a new connection must be the screen while we are sharing.
+  const outgoingTrack = (track) => (
+    track.kind === 'video' && screenTrackRef.current ? screenTrackRef.current : track
+  );
+
   // Clean up peer connection (P2P mode)
   const closePeerConnection = React.useCallback((peerId) => {
     const pc = peerConnections.current.get(peerId);
@@ -166,7 +216,7 @@ export function useWebRTC(userId) {
     if (streamToUse) {
       console.log('Adding tracks to SFU connection:', streamToUse.getTracks().map(t => t.kind));
       streamToUse.getTracks().forEach(track => {
-        pc.addTrack(track, streamToUse);
+        pc.addTrack(outgoingTrack(track), streamToUse);
       });
     } else {
       console.error('CRITICAL: No stream available for SFU connection');
@@ -279,7 +329,7 @@ export function useWebRTC(userId) {
       console.log('Adding local tracks to peer connection for:', peerId);
       currentStream.getTracks().forEach(track => {
         console.log('Adding track:', track.kind, track.id, 'to peer:', peerId);
-        pc.addTrack(track, currentStream);
+        pc.addTrack(outgoingTrack(track), currentStream);
       });
     } else {
       console.error('CRITICAL: No local stream available when creating peer connection for:', peerId);
@@ -458,6 +508,9 @@ export function useWebRTC(userId) {
 
   // Helper to stop media tracks and cleanup state
   const cleanupMedia = React.useCallback(() => {
+    // Leaving the call must also end the screen capture, or the browser keeps its recording indicator.
+    screenShareRef.current?.dispose();
+
     // Stop local stream tracks
     const stream = localStreamRef.current;
     if (stream) {
@@ -725,6 +778,20 @@ export function useWebRTC(userId) {
     }
   }, [localStream]);
 
+  // Start or stop sharing the screen. Clicks that arrive while a start or stop is still in
+  // flight are ignored; the browser's own "Stop sharing" always goes through the controller's queue.
+  const toggleScreenShare = React.useCallback(async () => {
+    const controller = screenShareRef.current;
+    if (!controller || controller.isBusy()) return { status: 'busy' };
+    try {
+      return controller.isActive() ? await controller.stop('user') : await controller.start();
+    } catch (err) {
+      console.error('Screen share failed:', err);
+      sendCallDiag(callRoomIdRef.current, 'error', { stage: 'screen_share', ...describeError(err) });
+      return { status: 'error', error: err };
+    }
+  }, []);
+
   // Handle SFU Device Switching
   React.useEffect(() => {
       const handleDeviceSwitch = async () => {
@@ -735,6 +802,8 @@ export function useWebRTC(userId) {
           const senders = pc.getSenders();
           
           for (const track of localStream.getTracks()) {
+              // Never push the camera over a screen share that is in progress.
+              if (track.kind === 'video' && isScreenSharingRef.current) continue;
               const sender = senders.find(s => s.track && s.track.kind === track.kind);
               if (sender) {
                   console.log(`SFU: Replacing ${track.kind} track`);
@@ -898,7 +967,8 @@ export function useWebRTC(userId) {
                   return {
                       ...p,
                       isMuted: payload.kind === 'audio' ? payload.muted : p.isMuted,
-                      isVideoOff: payload.kind === 'video' ? payload.muted : p.isVideoOff
+                      isVideoOff: payload.kind === 'video' ? payload.muted : p.isVideoOff,
+                      isScreenSharing: payload.kind === 'screen' ? Boolean(payload.screen_sharing) : p.isScreenSharing
                   };
               }
               return p;
@@ -925,6 +995,9 @@ export function useWebRTC(userId) {
       // Mark that we've had participants join (for call ending logic)
       hasEverHadParticipants.current = true;
       maxParticipantCount.current = Math.max(maxParticipantCount.current, 1);
+
+      // Someone joining mid-share has not seen our announcement; repeat it (idempotent for the others).
+      if (isScreenSharingRef.current) announceScreenSharing(callRoomIdRef.current, true);
       
       setParticipants(prev => {
         if (prev.find(p => p.user_id === payload.user_id)) return prev;
@@ -1614,6 +1687,8 @@ export function useWebRTC(userId) {
          }
       }
 
+      screenShareRef.current?.dispose();
+
       if (localStreamRef.current) {
         localStreamRef.current.getTracks().forEach(track => {
             try {
@@ -1632,6 +1707,9 @@ export function useWebRTC(userId) {
     };
   }, []); // Empty dependency array = runs only on mount/unmount
 
+  // Sharing swaps the video track, so it needs a camera track to swap (audio-only joins have none).
+  const canScreenShare = isScreenShareSupported() && Boolean(localStream?.getVideoTracks().length);
+
   return {
     isInCall,
     callState,
@@ -1648,6 +1726,10 @@ export function useWebRTC(userId) {
     leaveCall,
     toggleMute,
     toggleVideo,
+    isScreenSharing,
+    screenStream,
+    canScreenShare,
+    toggleScreenShare,
     acceptCall,
     declineCall
   };

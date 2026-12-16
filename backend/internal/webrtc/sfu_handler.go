@@ -567,6 +567,8 @@ func (h *SFUHandler) HandleSFUMuteUpdate(ctx context.Context, sigCtx *SignalingC
 		RoomID string `json:"room_id"`
 		Kind   string `json:"kind"`
 		Muted  bool   `json:"muted"`
+		// ScreenSharing is meaningful when Kind is "screen".
+		ScreenSharing bool `json:"screen_sharing"`
 	}
 	if err := json.Unmarshal(payload, &p); err != nil {
 		return &CallError{Code: "invalid_payload", Message: "Invalid mute update payload"}
@@ -588,6 +590,8 @@ func (h *SFUHandler) HandleSFUMuteUpdate(ctx context.Context, sigCtx *SignalingC
 		"user_id": sigCtx.UserID.String(),
 		"kind":    p.Kind,
 		"muted":   p.Muted,
+		// Only a "screen" update carries a share state; every other kind relays false.
+		"screen_sharing": p.Kind == MuteKindScreen && p.ScreenSharing,
 	}
 	payloadBytes, _ := json.Marshal(relayPayload)
 

@@ -36,6 +36,10 @@ const (
 	EventTypeSFUMuteUpdate = "sfu.mute_update"
 )
 
+// MuteKindScreen is the call.mute_update kind used to announce that a participant started or
+// stopped sharing their screen; the state travels in the screen_sharing field.
+const MuteKindScreen = "screen"
+
 // CallJoinPayload is sent by client to join a call
 type CallJoinPayload struct {
 	RoomID string `json:"room_id"` // conversation_id
