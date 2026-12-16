@@ -10,6 +10,15 @@ const DEFAULT_ICE_CONFIG = {
 };
 
 /**
+ * Perfect-negotiation role for a given peer. It must be a pure function of the
+ * two user IDs so both ends agree no matter when each one joined the room;
+ * the lower ID is polite (yields on glare) and the higher ID is impolite.
+ */
+export function isPolitePeer(myId, peerId) {
+  return String(myId) < String(peerId);
+}
+
+/**
  * Custom hook for WebRTC video/audio calls
  * Supports both P2P mesh (1:1 calls) and SFU (group calls)
  */
@@ -41,7 +50,7 @@ export function useWebRTC(userId) {
   
   // Perfect Negotiation Refs
   const ignoreOfferRef = React.useRef(false);
-  const isPoliteRef = React.useRef(false);
+  const userIdRef = React.useRef(userId);
   const makingOfferRef = React.useRef(false); 
   const isSettingRemoteAnswerPendingRef = React.useRef(false);
   
@@ -54,6 +63,7 @@ export function useWebRTC(userId) {
   React.useEffect(() => { callRoomIdRef.current = callRoomId; }, [callRoomId]);
   React.useEffect(() => { iceServersRef.current = iceServers; }, [iceServers]);
   React.useEffect(() => { callModeRef.current = callMode; }, [callMode]);
+  React.useEffect(() => { userIdRef.current = userId; }, [userId]);
   
   // Ref for isVideoOff state (needed in migration handler's setTimeout callback)
   const isVideoOffRef = React.useRef(false);
@@ -504,7 +514,6 @@ export function useWebRTC(userId) {
       hasEverHadParticipants.current = false;
       maxParticipantCount.current = 0;
       ignoreOfferRef.current = false; // Reset glare state
-      isPoliteRef.current = false; // Reset politeness
 
       // Set roomId in both state and ref immediately
       setCallRoomId(roomId);
@@ -575,7 +584,6 @@ export function useWebRTC(userId) {
     hasEverHadParticipants.current = false;
     maxParticipantCount.current = 0;
     ignoreOfferRef.current = false;
-    isPoliteRef.current = false;
     makingOfferRef.current = false;
     isSettingRemoteAnswerPendingRef.current = false;
 
@@ -708,24 +716,6 @@ export function useWebRTC(userId) {
       setCallMode(mode);
       callModeRef.current = mode; // Keep ref in sync
 
-      // Determine Politeness for P2P calls
-      if (mode === 'p2p') {
-        // Find the other participant (assuming 1:1 P2P for now)
-        const myId = userId;
-        const otherPart = (payload.participants || []).find(p => p.user_id !== myId);
-        if (otherPart) {
-             // Lexicographical comparison: Lower ID = Polite (Yields)
-             // Higher ID = Impolite (Persists)
-             const isPolite = myId < otherPart.user_id;
-             isPoliteRef.current = isPolite;
-             console.log("Determined politeness:", isPolite ? 'Polite' : 'Impolite', "My ID:", myId, "Other:", otherPart.user_id);
-        } else {
-          // If no other participant, we are effectively the initiator and can be impolite by default
-          isPoliteRef.current = false;
-          console.log("No other participant found, defaulting to Impolite.");
-        }
-      }
-      
       if (mode === 'sfu') {
         // SFU mode: wait for sfu.offer from server
         console.log('SFU mode: initializing connection');
@@ -1025,7 +1015,7 @@ export function useWebRTC(userId) {
       ignoreOfferRef.current = false; // Reset for this offer
 
       if (offerCollision) {
-          if (!isPoliteRef.current) {
+          if (!isPolitePeer(userIdRef.current, payload.from_id)) {
               // Impolite: Ignore their offer, keep trying to send ours
               ignoreOfferRef.current = true;
               console.log("Glare detected: Ignoring incoming offer (Impolite)");
@@ -1145,13 +1135,9 @@ export function useWebRTC(userId) {
       
       if (pc && pc.remoteDescription && !isSettingRemoteAnswerPendingRef.current) {
         try {
-          // Ignore candidates if we are currently ignoring offers (glare state)
-          if (ignoreOfferRef.current) {
-               console.log("Ignoring candidate during glare resolution");
-               return;
-          }
           await pc.addIceCandidate(new RTCIceCandidate(candidate));
         } catch (err) {
+          // Candidates belonging to an offer we ignored during glare are expected to fail.
           if (!ignoreOfferRef.current) {
             console.error('Failed to add ICE candidate:', err);
           }

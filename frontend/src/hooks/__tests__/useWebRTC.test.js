@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { useWebRTC } from '../useWebRTC';
+import { useWebRTC, isPolitePeer } from '../useWebRTC';
 import wsService from '../../services/websocket';
 
 // --- Mocks ---
@@ -36,6 +36,8 @@ class MockRTCPeerConnection {
     this.localDescription = null;
     this.remoteDescription = null;
     this.tracks = new Set();
+    this.signalingState = 'stable';
+    MockRTCPeerConnection.instances.push(this);
   }
 
   addTrack(track, _stream) {
@@ -69,6 +71,8 @@ class MockRTCPeerConnection {
   async addIceCandidate(_candidate) {}
 }
 
+MockRTCPeerConnection.instances = [];
+
 const originalRTCPeerConnection = window.RTCPeerConnection;
 const originalRTCIceCandidate = window.RTCIceCandidate;
 
@@ -82,6 +86,8 @@ describe('useWebRTC', () => {
     // Restore globals
     window.RTCPeerConnection = MockRTCPeerConnection;
     window.RTCIceCandidate = class MockCandidate { constructor(c) { Object.assign(this, c); } };
+    window.RTCSessionDescription = class MockSessionDescription { constructor(d) { Object.assign(this, d); } };
+    MockRTCPeerConnection.instances = [];
 
     // Setup wsService mock by clearing it and re-mocking on
     wsService.on.mockImplementation((event, callback) => {
@@ -192,5 +198,82 @@ describe('useWebRTC', () => {
     
     // Verify leave message sent
     expect(wsService.send).toHaveBeenCalledWith('call.leave', { room_id: 'room-1' });
+  });
+
+  describe('perfect negotiation roles', () => {
+    // The lower user ID is polite, the higher is impolite, whatever the join order.
+    const LOW = '045a25c0-6511-4d41-b9b2-e66da5c3c26c';
+    const HIGH = 'c6ded20c-762c-4e9a-a406-cca7a2e273fa';
+
+    it('isPolitePeer is complementary for any pair of IDs', () => {
+      expect(isPolitePeer(LOW, HIGH)).toBe(true);
+      expect(isPolitePeer(HIGH, LOW)).toBe(false);
+    });
+
+    // Reproduces the caller side: call.config arrives while the caller is alone in the room,
+    // then the callee joins and both ends send an offer at the same time.
+    async function joinAloneThenPeerJoins(myId, peerId) {
+      const { result } = renderHook(() => useWebRTC(myId));
+      await act(async () => {
+        await result.current.joinCall('room-1', false);
+      });
+      await act(async () => {
+        await wsCallbacks['call.config']({
+          room_id: 'room-1',
+          mode: 'p2p',
+          is_initiator: true,
+          ice_servers: [],
+          participants: [{ user_id: myId, username: 'me' }],
+        });
+      });
+      await act(async () => {
+        wsCallbacks['call.participant_joined']({ user_id: peerId, username: 'peer' });
+      });
+      const pc = MockRTCPeerConnection.instances.at(-1);
+      pc.signalingState = 'have-local-offer';
+      wsService.send.mockClear();
+      return pc;
+    }
+
+    const glareOffer = (fromId) => ({
+      room_id: 'room-1',
+      from_id: fromId,
+      sdp: JSON.stringify({ type: 'offer', sdp: 'remote-offer-sdp' }),
+    });
+
+    it('lower-ID caller yields to the callee offer even though it joined alone first', async () => {
+      const pc = await joinAloneThenPeerJoins(LOW, HIGH);
+
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(HIGH)); });
+
+      expect(pc.remoteDescription).toMatchObject({ type: 'offer', sdp: 'remote-offer-sdp' });
+      expect(wsService.send).toHaveBeenCalledWith('call.answer', expect.objectContaining({ target_id: HIGH }));
+    }, 15000);
+
+    it('higher-ID caller ignores the callee offer on glare', async () => {
+      const pc = await joinAloneThenPeerJoins(HIGH, LOW);
+
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(LOW)); });
+
+      expect(pc.remoteDescription).toBeNull();
+      expect(wsService.send).not.toHaveBeenCalledWith('call.answer', expect.anything());
+    }, 15000);
+
+    it('keeps applying remote ICE candidates after an offer was ignored', async () => {
+      const pc = await joinAloneThenPeerJoins(HIGH, LOW);
+      const addSpy = vi.spyOn(pc, 'addIceCandidate');
+
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(LOW)); });
+      // Our own offer is answered, so a remote description exists from here on.
+      pc.remoteDescription = { type: 'answer', sdp: 'remote-answer-sdp' };
+      await act(async () => {
+        await wsCallbacks['call.ice_candidate']({
+          from_id: LOW,
+          candidate: JSON.stringify({ candidate: 'candidate:1 1 udp 1 203.0.113.1 5000 typ host', sdpMid: '0', sdpMLineIndex: 0 }),
+        });
+      });
+
+      expect(addSpy).toHaveBeenCalledTimes(1);
+    }, 15000);
   });
 });
