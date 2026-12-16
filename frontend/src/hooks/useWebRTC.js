@@ -1,5 +1,6 @@
 import React from 'react';
 import wsService from '../services/websocket';
+import { attachPeerDiagnostics, sendCallDiag, describeError } from '../services/callDiag';
 
 // ICE configuration will be received from server
 const DEFAULT_ICE_CONFIG = {
@@ -16,6 +17,38 @@ const DEFAULT_ICE_CONFIG = {
  */
 export function isPolitePeer(myId, peerId) {
   return String(myId) < String(peerId);
+}
+
+/**
+ * A user can be signed in on several devices and the server may still fan call signaling
+ * out to all of them. Only a client that is in (or joining) the call may act on it: an idle
+ * one must neither answer an offer nor feed candidates into a connection that is not its own.
+ */
+export function isForRoom(currentRoomId, payload) {
+  return Boolean(currentRoomId) && (!payload?.room_id || payload.room_id === currentRoomId);
+}
+
+const MAX_OUTBOX = 200;
+const OFFER_RETRY_MS = 3000;
+const OFFER_RETRY_MAX = 4;
+
+/**
+ * Send call signaling, holding it if the socket is down or not yet authenticated. A mobile
+ * socket can drop and reconnect mid-call; candidates and SDP sent in that gap used to vanish
+ * silently, which leaves the peer without a way to reach us. Held messages are replayed by
+ * flushOutbox once the socket is authenticated again.
+ */
+export function sendSignal(outbox, type, payload) {
+  if (wsService.send(type, payload) !== false) return true;
+  if (outbox.length < MAX_OUTBOX) outbox.push({ type, payload });
+  return false;
+}
+
+export function flushOutbox(outbox) {
+  const held = outbox.splice(0);
+  for (const item of held) {
+    if (wsService.send(item.type, item.payload) === false) outbox.push(item);
+  }
 }
 
 /**
@@ -41,6 +74,12 @@ export function useWebRTC(userId) {
   const peerConnections = React.useRef(new Map());
   const pendingCandidates = React.useRef(new Map()); // Store ICE candidates until connection is ready
   const processedCandidates = React.useRef(new Set()); // Deduplication set for ICE candidates
+  const pendingOffers = React.useRef(new Map()); // Offers that arrived before our peer connection existed
+  const handleOfferRef = React.useRef(null);
+  const outboxRef = React.useRef([]); // signaling held while the socket is down
+  const offerRetryTimers = React.useRef(new Map()); // peerId -> timer re-sending an unanswered offer
+  const lastHandledOffer = React.useRef(new Map()); // peerId -> sdp of the last offer we answered
+  const peerDiags = React.useRef(new Map()); // peerId -> call.diag reporter for that connection
   
   // CRITICAL: Use refs for values that need to be accessed in callbacks without stale closures
   const localStreamRef = React.useRef(null);
@@ -95,6 +134,11 @@ export function useWebRTC(userId) {
       });
     }
     pendingCandidates.current.delete(peerId);
+    pendingOffers.current.delete(peerId);
+    peerDiags.current.delete(peerId);
+    clearTimeout(offerRetryTimers.current.get(peerId));
+    offerRetryTimers.current.delete(peerId);
+    lastHandledOffer.current.delete(peerId);
   }, []);
 
   // Close SFU connection
@@ -227,6 +271,8 @@ export function useWebRTC(userId) {
     
     const pc = new RTCPeerConnection({ iceServers: currentIceServers });
     peerConnections.current.set(peerId, pc);
+    const peerDiag = attachPeerDiagnostics(pc, () => callRoomIdRef.current, peerId);
+    peerDiags.current.set(peerId, peerDiag);
 
     // Add local tracks to connection
     if (currentStream) {
@@ -244,9 +290,10 @@ export function useWebRTC(userId) {
     // Handle ICE candidates - use ref for roomId to avoid stale closure
     pc.onicecandidate = (event) => {
       if (event.candidate) {
+        peerDiag.localCandidate(event.candidate);
         const roomId = callRoomIdRef.current;
         if (roomId) {
-          wsService.send('call.ice_candidate', {
+          sendSignal(outboxRef.current, 'call.ice_candidate', {
             room_id: roomId,
             target_id: peerId,
             candidate: JSON.stringify(event.candidate)
@@ -269,7 +316,7 @@ export function useWebRTC(userId) {
           await pc.setLocalDescription(restartOffer);
           const roomId = callRoomIdRef.current;
           if (roomId) {
-            wsService.send('call.offer', {
+            sendSignal(outboxRef.current, 'call.offer', {
               room_id: roomId,
               target_id: peerId,
               sdp: JSON.stringify(restartOffer)
@@ -312,29 +359,58 @@ export function useWebRTC(userId) {
       }
     };
 
+    // The remote end may not be able to act on our offer yet (it was still starting its camera,
+    // or its socket was reconnecting), and an impolite peer ignores the other side's offer while
+    // it waits for the answer, so a lost offer would otherwise deadlock the call. Re-send the same
+    // offer while it is still unanswered.
+    const scheduleOfferRetry = (attempt) => {
+      clearTimeout(offerRetryTimers.current.get(peerId));
+      if (attempt > OFFER_RETRY_MAX) return;
+      const timer = setTimeout(() => {
+        const roomId = callRoomIdRef.current;
+        if (!roomId || pc.signalingState !== 'have-local-offer' || pc.localDescription?.type !== 'offer') return;
+        sendSignal(outboxRef.current, 'call.offer', {
+          room_id: roomId,
+          sdp: JSON.stringify(pc.localDescription),
+          target_id: peerId
+        });
+        sendCallDiag(roomId, 'offer_resent', { peer: peerId, attempt });
+        scheduleOfferRetry(attempt + 1);
+      }, OFFER_RETRY_MS);
+      offerRetryTimers.current.set(peerId, timer);
+    };
+
     // Log negotiation needed events
     pc.onnegotiationneeded = async () => {
       console.log('Negotiation needed for peer:', peerId, 'isInitiator:', isInitiator);
       if (callModeRef.current === 'sfu') return; // Only for P2P
-      
-      // Perfect negotiation logic
+
+      // Only start an offer from a stable state. After a polite rollback the event fires
+      // while the remote offer is still being applied; an argument-less
+      // setLocalDescription() would then produce an ANSWER that was sent as an offer.
+      // Chrome re-fires the event once the pending negotiation completes.
+      if (pc.signalingState !== 'stable') return;
+
       try {
-          makingOfferRef.current = true;
-          await pc.setLocalDescription(); // Create and set local offer
-          
-          // Send offer to signaling server
-          const roomId = callRoomIdRef.current;
-          if (roomId) {
-            wsService.send('call.offer', {
-                room_id: roomId,
-                sdp: JSON.stringify(pc.localDescription),
-                target_id: peerId
-            });
-          }
+        makingOfferRef.current = true;
+        const offer = await pc.createOffer();
+        if (pc.signalingState !== 'stable') return; // a remote offer won the race
+        await pc.setLocalDescription(offer);
+
+        const roomId = callRoomIdRef.current;
+        if (roomId && pc.localDescription?.type === 'offer') {
+          sendSignal(outboxRef.current, 'call.offer', {
+            room_id: roomId,
+            sdp: JSON.stringify(pc.localDescription),
+            target_id: peerId
+          });
+          scheduleOfferRetry(1);
+        }
       } catch (err) {
-          console.error('Error during negotiation:', err);
+        console.error('Error during negotiation:', err);
+        peerDiag.error('createOffer/setLocalDescription', err);
       } finally {
-          makingOfferRef.current = false;
+        makingOfferRef.current = false;
       }
     };
 
@@ -415,6 +491,7 @@ export function useWebRTC(userId) {
       return stream;
     } catch (err) {
       console.error('Failed to get local media:', err);
+      sendCallDiag(callRoomIdRef.current, 'error', { stage: 'getUserMedia', ...describeError(err) });
       
       // Provide specific error messages based on the error type
       let errorMessage = 'Could not access camera/microphone';
@@ -503,24 +580,29 @@ export function useWebRTC(userId) {
 
       // Ensure we start with a clean slate
       cleanupMedia();
-      
-      // Small delay to allow OS to release hardware devices from previous call
-      await new Promise(resolve => setTimeout(resolve, 750));
 
-      setCallState('connecting');
-      setError(null);
-      
       // Reset tracking refs for new call
       hasEverHadParticipants.current = false;
       maxParticipantCount.current = 0;
       ignoreOfferRef.current = false; // Reset glare state
       processedCandidates.current.clear();
       pendingCandidates.current.clear();
+      pendingOffers.current.clear();
+      lastHandledOffer.current.clear();
+      outboxRef.current.length = 0;
 
-      // Set roomId in both state and ref immediately
+      // Set roomId in both state and ref immediately. This must happen before any await so
+      // an offer that arrives while the camera is still starting is accepted (and queued)
+      // instead of being dropped as belonging to no call.
       setCallRoomId(roomId);
       callRoomIdRef.current = roomId;
 
+      // Small delay to allow OS to release hardware devices from previous call
+      await new Promise(resolve => setTimeout(resolve, 750));
+
+      setCallState('connecting');
+      setError(null);
+      
       // Get local media first with fallback - this must succeed before we join
       console.log('Requesting media permissions for room:', roomId);
       const stream = await getLocalMediaWithFallback(videoEnabled);
@@ -568,6 +650,8 @@ export function useWebRTC(userId) {
         wsService.send('call.leave', { room_id: callRoomIdRef.current });
       }
     }
+
+    pendingOffers.current.clear();
 
     // Stop local stream
     cleanupMedia();
@@ -670,6 +754,14 @@ export function useWebRTC(userId) {
       handleDeviceSwitch();
   }, [localStream]);
 
+  // Apply an offer that arrived before the connection for that peer existed.
+  const flushPendingOffer = React.useCallback((peerId) => {
+    const queued = pendingOffers.current.get(peerId);
+    if (!queued) return;
+    pendingOffers.current.delete(peerId);
+    handleOfferRef.current?.(queued);
+  }, []);
+
   // Handle incoming call config (after joining)
   React.useEffect(() => {
     const handleCallConfig = async (payload) => {
@@ -771,13 +863,14 @@ export function useWebRTC(userId) {
             // Initiate connection. If we are IMPOLITE (Initiator logic), we might start negotiation.
             // If we are POLITE (Joiner), we might also trigger negotiation but will yield if glarin.
             createPeerConnection(participant.user_id, participant.username, payload.is_initiator);
+            flushPendingOffer(participant.user_id);
         }
       }
     };
 
     const unsubConfig = wsService.on('call.config', handleCallConfig);
     return () => unsubConfig();
-  }, [userId, createPeerConnection, createSFUConnection]);
+  }, [userId, createPeerConnection, createSFUConnection, flushPendingOffer]);
 
   // Handle mute updates
   React.useEffect(() => {
@@ -844,13 +937,14 @@ export function useWebRTC(userId) {
       // But we MUST create the PC to be able to receive/send offers.
       if (callModeRef.current !== 'sfu') {
           console.log('P2P: New participant joined, creating connection:', payload.user_id);
-          createPeerConnection(payload.user_id, payload.username, true); 
+          createPeerConnection(payload.user_id, payload.username, true);
+          flushPendingOffer(payload.user_id); 
       }
     };
 
     const unsubJoined = wsService.on('call.participant_joined', handleParticipantJoined);
     return () => unsubJoined();
-  }, [userId, createPeerConnection]);
+  }, [userId, createPeerConnection, flushPendingOffer]);
 
   // Handle participant left
   React.useEffect(() => {
@@ -1005,15 +1099,21 @@ export function useWebRTC(userId) {
       console.log('Local stream ref tracks:', localStreamRef.current?.getTracks().map(t => t.kind));
       
       if (callModeRef.current === 'sfu') return; // Only for P2P
+      if (!isForRoom(callRoomIdRef.current, payload)) return; // idle client, or a different call
 
-      // The offer can outrun our own call.config / participant_joined handling.
-      // Create the connection on demand instead of dropping the offer.
-      const pc = peerConnections.current.get(payload.from_id)
-        || (callRoomIdRef.current ? createPeerConnection(payload.from_id, payload.from_name, false) : null);
+      const pc = peerConnections.current.get(payload.from_id);
       if (!pc) {
-        console.error('No peer connection for:', payload.from_id, 'when receiving offer.');
+        // The offer outran our own call.join / call.config handling (slow camera start, a
+        // reconnect that rejoined the room early). Dropping it deadlocks the call because
+        // the sender will not offer again, so hold it and apply it as soon as the
+        // connection exists, with the full ICE config and local tracks.
+        console.log('Offer arrived before the peer connection exists, queueing:', payload.from_id);
+        pendingOffers.current.set(payload.from_id, payload);
         return;
       }
+
+      // A re-sent copy of an offer we already answered: nothing to do.
+      if (lastHandledOffer.current.get(payload.from_id) === payload.sdp && pc.signalingState === 'stable') return;
 
       // Perfect Negotiation / Glare Fix
       const offerCollision = makingOfferRef.current || pc.signalingState !== 'stable';
@@ -1060,7 +1160,7 @@ export function useWebRTC(userId) {
           console.log('Flushing', pendingOffer.length, 'pending ICE candidates after setRemoteDescription (offer)');
           for (const c of pendingOffer) {
             await pc.addIceCandidate(new RTCIceCandidate(c))
-              .catch(err => console.error('Failed to add buffered ICE candidate:', err));
+              .catch(err => { console.error('Failed to add buffered ICE candidate:', err); peerDiags.current.get(payload.from_id)?.error('addIceCandidate', err); });
           }
           pendingCandidates.current.delete(payload.from_id);
         }
@@ -1070,19 +1170,22 @@ export function useWebRTC(userId) {
         await pc.setLocalDescription(answer);
         
         console.log('Sending answer to:', payload.from_id);
-        wsService.send('call.answer', {
+        sendSignal(outboxRef.current, 'call.answer', {
           room_id: payload.room_id,
           target_id: payload.from_id,
           sdp: JSON.stringify(answer)
         });
         
+        lastHandledOffer.current.set(payload.from_id, payload.sdp);
         console.log('Answer sent successfully');
       } catch (err) {
         console.error('Failed to handle offer:', err);
+        peerDiags.current.get(payload.from_id)?.error('handleOffer(setRemoteDescription/createAnswer/setLocalDescription)', err);
         isSettingRemoteAnswerPendingRef.current = false;
       }
     };
 
+    handleOfferRef.current = handleOffer;
     const unsubOffer = wsService.on('call.offer', handleOffer);
     return () => unsubOffer();
   }, [createPeerConnection]);
@@ -1092,6 +1195,7 @@ export function useWebRTC(userId) {
     const handleAnswer = async (payload) => {
       console.log('Received answer from:', payload.from_id);
       if (callModeRef.current === 'sfu') return; // Only for P2P
+      if (!isForRoom(callRoomIdRef.current, payload)) return;
       
       const pc = peerConnections.current.get(payload.from_id);
       if (!pc) {
@@ -1109,12 +1213,13 @@ export function useWebRTC(userId) {
           console.log('Flushing', pendingAnswer.length, 'pending ICE candidates after setRemoteDescription (answer)');
           for (const c of pendingAnswer) {
             await pc.addIceCandidate(new RTCIceCandidate(c))
-              .catch(err => console.error('Failed to add buffered ICE candidate:', err));
+              .catch(err => { console.error('Failed to add buffered ICE candidate:', err); peerDiags.current.get(payload.from_id)?.error('addIceCandidate', err); });
           }
           pendingCandidates.current.delete(payload.from_id);
         }
       } catch (err) {
         console.error('Failed to handle answer:', err);
+        peerDiags.current.get(payload.from_id)?.error('setRemoteDescription(answer)', err);
       }
     };
 
@@ -1126,6 +1231,7 @@ export function useWebRTC(userId) {
   React.useEffect(() => {
     const handleIceCandidate = async (payload) => {
       if (callModeRef.current === 'sfu') return; // Only for P2P
+      if (!isForRoom(callRoomIdRef.current, payload)) return;
 
       // FIX: Deduplicate candidates
       const candidateKey = payload.candidate; // Raw JSON string is a good key
@@ -1137,6 +1243,7 @@ export function useWebRTC(userId) {
 
       const pc = peerConnections.current.get(payload.from_id);
       const candidate = JSON.parse(payload.candidate);
+      peerDiags.current.get(payload.from_id)?.remoteCandidate(candidate);
       
       if (pc && pc.remoteDescription && !isSettingRemoteAnswerPendingRef.current) {
         try {
@@ -1145,6 +1252,7 @@ export function useWebRTC(userId) {
           // Candidates belonging to an offer we ignored during glare are expected to fail.
           if (!ignoreOfferRef.current) {
             console.error('Failed to add ICE candidate:', err);
+            peerDiags.current.get(payload.from_id)?.error('addIceCandidate', err);
           }
         }
       } else {
@@ -1401,7 +1509,15 @@ export function useWebRTC(userId) {
       }
     };
 
+    // The same user answered on another device or tab; stop ringing here.
+    const handleAnsweredElsewhere = (payload) => {
+      if (incomingCall?.conversationId === payload.room_id) {
+        setIncomingCall(null);
+      }
+    };
+
     const unsubIncoming = wsService.on('call.incoming', handleIncomingCall);
+    const unsubAnsweredElsewhere = wsService.on('call.answered_elsewhere', handleAnsweredElsewhere);
     const unsubCancelled = wsService.on('call.cancelled', handleCallCancelled);
     const unsubEnded = wsService.on('call.ended', handleCallEnded);
     const unsubDeclined = wsService.on('call.declined', handleCallDeclined);
@@ -1409,6 +1525,7 @@ export function useWebRTC(userId) {
 
     return () => {
       unsubIncoming();
+      unsubAnsweredElsewhere();
       unsubCancelled();
       unsubEnded();
       unsubDeclined();
@@ -1454,6 +1571,7 @@ export function useWebRTC(userId) {
       
       if (payload.status === 'connected') {
         const currentRoomId = callRoomIdRef.current;
+        if (currentRoomId) flushOutbox(outboxRef.current);
         // If we were in a call and lost connection, try to rejoin
         if (currentRoomId && isInCall) {
           console.log('Regained WebSocket connection, attempting to re-join room:', currentRoomId);

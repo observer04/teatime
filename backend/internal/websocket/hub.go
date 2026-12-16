@@ -334,6 +334,8 @@ func (h *Hub) HandleMessage(client *Client, msg *Message) {
 		h.handleSFUCandidate(client, msg.Payload)
 	case webrtc.EventTypeSFULeave:
 		h.handleSFULeave(client, msg.Payload)
+	case webrtc.EventTypeCallDiag:
+		h.handleCallDiag(client, msg.Payload)
 	default:
 		client.sendError("unknown_event", "Unknown event type: "+msg.Type)
 	}
@@ -658,10 +660,20 @@ func (h *Hub) handleCallJoin(client *Client, payload json.RawMessage) {
 		Username: client.Username(),
 	}
 
+	// Record this socket as the call's endpoint before joining, so signaling published
+	// during the join already reaches only this socket.
+	joinedRoom, marked := h.markCallJoined(client, payload)
+	failed := func() {
+		if marked {
+			client.ClearInCall(joinedRoom)
+		}
+	}
+
 	// Route through SFU handler if available — it auto-delegates to P2P for 1:1 calls
 	if h.sfuHandler != nil {
 		config, err := h.sfuHandler.HandleGroupJoin(context.Background(), sigCtx, payload)
 		if err != nil {
+			failed()
 			if callErr, ok := err.(*webrtc.CallError); ok {
 				client.sendError(callErr.Code, callErr.Message)
 			} else {
@@ -682,6 +694,7 @@ func (h *Hub) handleCallJoin(client *Client, payload json.RawMessage) {
 
 	config, err := h.callHandler.HandleJoin(context.Background(), sigCtx, payload)
 	if err != nil {
+		failed()
 		if callErr, ok := err.(*webrtc.CallError); ok {
 			client.sendError(callErr.Code, callErr.Message)
 		} else {
@@ -695,6 +708,9 @@ func (h *Hub) handleCallJoin(client *Client, payload json.RawMessage) {
 }
 
 func (h *Hub) handleCallLeave(client *Client, payload json.RawMessage) {
+	if roomID, ok := callRoomID(payload); ok {
+		client.ClearInCall(roomID)
+	}
 	if !client.IsAuthenticated() || h.callHandler == nil {
 		return
 	}
@@ -839,8 +855,13 @@ func (h *Hub) handleSFUJoin(client *Client, payload json.RawMessage) {
 		Username: client.Username(),
 	}
 
+	joinedRoom, marked := h.markCallJoined(client, payload)
+
 	config, err := h.sfuHandler.HandleGroupJoin(context.Background(), sigCtx, payload)
 	if err != nil {
+		if marked {
+			client.ClearInCall(joinedRoom)
+		}
 		if callErr, ok := err.(*webrtc.CallError); ok {
 			client.sendError(callErr.Code, callErr.Message)
 		} else {
@@ -912,6 +933,9 @@ func (h *Hub) handleSFUCandidate(client *Client, payload json.RawMessage) {
 }
 
 func (h *Hub) handleSFULeave(client *Client, payload json.RawMessage) {
+	if roomID, ok := callRoomID(payload); ok {
+		client.ClearInCall(roomID)
+	}
 	if !client.IsAuthenticated() || h.sfuHandler == nil {
 		return
 	}
@@ -1054,6 +1078,89 @@ func (h *Hub) deliverToRoom(roomID uuid.UUID, psMsg *pubsub.Message) {
 	}
 }
 
+// callSignalTypes are the per-call signaling events addressed to one participant.
+// A user can have several sockets (phone and laptop, two tabs); each is subscribed to the
+// user's topic, so without filtering every socket would receive, and could answer, an
+// offer meant for the one socket that actually joined the call.
+var callSignalTypes = map[string]bool{
+	webrtc.EventTypeCallOffer:        true,
+	webrtc.EventTypeCallAnswer:       true,
+	webrtc.EventTypeCallICECandidate: true,
+	webrtc.EventTypeSFUOffer:         true,
+	webrtc.EventTypeSFUAnswer:        true,
+	webrtc.EventTypeSFUCandidate:     true,
+	webrtc.EventTypeSFUTracks:        true,
+}
+
+// callRoomID extracts the room_id of a call payload.
+func callRoomID(payload json.RawMessage) (uuid.UUID, bool) {
+	var p struct {
+		RoomID string `json:"room_id"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(p.RoomID)
+	if err != nil {
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// shouldDeliverCallSignal reports whether client should receive a call signaling message.
+// If some socket of the user joined the call, only that socket gets it. If none is
+// recorded (for example just after a reconnect) it falls back to every socket.
+func (h *Hub) shouldDeliverCallSignal(client *Client, userID uuid.UUID, msgType string, payload json.RawMessage) bool {
+	if !callSignalTypes[msgType] {
+		return true
+	}
+	roomID, ok := callRoomID(payload)
+	if !ok {
+		return true
+	}
+	if client.InCall(roomID) {
+		return true
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for other := range h.clients[userID] {
+		if other != client && other.InCall(roomID) {
+			return false
+		}
+	}
+	return true
+}
+
+// markCallJoined records which socket joined the call and tells the user's other sockets
+// that the call was answered elsewhere so they stop ringing. It returns false if the
+// payload has no valid room_id.
+func (h *Hub) markCallJoined(client *Client, payload json.RawMessage) (uuid.UUID, bool) {
+	roomID, ok := callRoomID(payload)
+	if !ok {
+		return uuid.Nil, false
+	}
+	client.MarkInCall(roomID)
+
+	h.mu.RLock()
+	others := make([]*Client, 0, 2)
+	for other := range h.clients[client.UserID()] {
+		if other != client {
+			others = append(others, other)
+		}
+	}
+	h.mu.RUnlock()
+
+	if len(others) > 0 {
+		if msg, err := NewMessage("call.answered_elsewhere", map[string]string{"room_id": roomID.String()}); err == nil {
+			for _, other := range others {
+				_ = other.Send(msg)
+			}
+		}
+	}
+	return roomID, true
+}
+
 // subscribeUserToEvents creates PubSub subscription for user-specific events
 func (h *Hub) subscribeUserToEvents(client *Client, userID uuid.UUID) {
 	topic := pubsub.Topics.User(userID.String())
@@ -1061,6 +1168,10 @@ func (h *Hub) subscribeUserToEvents(client *Client, userID uuid.UUID) {
 
 	sub, err := h.pubsub.Subscribe(context.Background(), topic, func(ctx context.Context, msg *pubsub.Message) {
 		h.logger.Info("received pubsub message for user", "user_id", userID, "type", msg.Type, "topic", msg.Topic)
+		if !h.shouldDeliverCallSignal(client, userID, msg.Type, msg.Payload) {
+			h.logger.Debug("skipping call signal for socket that did not join the call", "user_id", userID, "type", msg.Type)
+			return
+		}
 		wsMsg := &Message{
 			Type:      msg.Type,
 			Payload:   msg.Payload,
@@ -1100,4 +1211,45 @@ func (h *Hub) IsUserOnline(userID uuid.UUID) bool {
 	defer h.mu.RUnlock()
 	clients, ok := h.clients[userID]
 	return ok && len(clients) > 0
+}
+
+const (
+	// maxCallDiagPayload bounds a single call.diag message.
+	maxCallDiagPayload = 4096
+	// maxCallDiagPerWindow limits how many call.diag messages one socket may log per window.
+	maxCallDiagPerWindow = 120
+	callDiagWindow       = time.Minute
+)
+
+// handleCallDiag logs client-side call diagnostics so a real-device call can be followed in
+// the server logs. It is never relayed to other users. Messages are size-limited and
+// rate-limited per socket so a misbehaving client cannot flood the log.
+func (h *Hub) handleCallDiag(client *Client, payload json.RawMessage) {
+	if !client.IsAuthenticated() {
+		return
+	}
+	if len(payload) > maxCallDiagPayload || !client.allowDiag(time.Now()) {
+		return
+	}
+
+	var p struct {
+		RoomID string          `json:"room_id"`
+		Event  string          `json:"event"`
+		Data   json.RawMessage `json:"data"`
+		UA     string          `json:"ua"`
+	}
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return
+	}
+	if len(p.UA) > 200 {
+		p.UA = p.UA[:200]
+	}
+
+	h.logger.Info("call.diag",
+		"user_id", client.UserID(),
+		"room_id", p.RoomID,
+		"event", p.Event,
+		"data", string(p.Data),
+		"ua", p.UA,
+	)
 }

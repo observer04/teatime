@@ -1,4 +1,5 @@
 import React from 'react';
+import { remoteMediaState } from './callMedia';
 import { 
   X, 
   Mic, 
@@ -18,24 +19,27 @@ import {
  */
 function RemoteVideoTile({ stream, username, isMuted, isVideoOff }) {
   const videoRef = React.useRef(null);
+  // The <video> element is unmounted while the camera is off, so the stream has to be
+  // re-attached to the new element whenever it comes back.
+  const showVideo = Boolean(stream) && !isVideoOff;
 
   React.useEffect(() => {
     const videoEl = videoRef.current;
     if (videoEl && stream) {
       videoEl.srcObject = stream;
       // Explicitly attempt to play to handle autoplay policies
-      videoEl.play().catch(e => console.error("Error auto-playing remote video:", e));
+      videoEl.play()?.catch(e => console.error("Error auto-playing remote video:", e));
     }
     return () => {
       if (videoEl) {
         videoEl.srcObject = null;
       }
     };
-  }, [stream]);
+  }, [stream, showVideo]);
 
   return (
     <div className="relative w-full h-full bg-neutral-900/80 overflow-hidden">
-      {stream && !isVideoOff ? (
+      {showVideo ? (
         <video
           ref={videoRef}
           autoPlay
@@ -74,20 +78,24 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
   const [position, setPosition] = React.useState({ x: 16, y: 80 }); // Top-right with padding
   const [isDragging, setIsDragging] = React.useState(false);
   const dragOffset = React.useRef({ x: 0, y: 0 });
+  // Turning the camera off unmounts the <video>; turning it on mounts a fresh element that
+  // has no srcObject. Re-attach the stream whenever the element comes back, otherwise the
+  // self-view stays black.
+  const showVideo = Boolean(stream) && !isVideoOff;
 
   React.useEffect(() => {
     const videoEl = videoRef.current;
     if (videoEl && stream) {
       videoEl.srcObject = stream;
       // Local video is muted by default (prop), so autoplay usually works, but good to be explicit
-      videoEl.play().catch(e => console.error("Error auto-playing local video:", e));
+      videoEl.play()?.catch(e => console.error("Error auto-playing local video:", e));
     }
     return () => {
       if (videoEl) {
         videoEl.srcObject = null;
       }
     };
-  }, [stream]);
+  }, [stream, showVideo]);
 
   // Handle drag start
   const handleDragStart = React.useCallback((e) => {
@@ -163,7 +171,7 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
       onMouseDown={handleDragStart}
       onTouchStart={handleDragStart}
     >
-      {stream && !isVideoOff ? (
+      {showVideo ? (
         <video
           ref={videoRef}
           autoPlay
@@ -204,7 +212,7 @@ function LocalVideoPiP({ stream, isMuted, isVideoOff }) {
 /**
  * Grid layout for multiple remote participants
  */
-function RemoteVideoGrid({ remoteStreams }) {
+function RemoteVideoGrid({ remoteStreams, participants }) {
   const remoteEntries = Object.entries(remoteStreams);
   
   // Determine grid layout based on participant count
@@ -218,16 +226,19 @@ function RemoteVideoGrid({ remoteStreams }) {
 
   return (
     <div className={`w-full h-full grid ${getGridClass()} gap-2`}>
-      {remoteEntries.map(([peerId, { stream, username }]) => (
-        <div key={peerId} className="relative bg-neutral-900/80 rounded-lg overflow-hidden">
-          <RemoteVideoTile
-            stream={stream}
-            username={username}
-            isMuted={false}
-            isVideoOff={!stream}
-          />
-        </div>
-      ))}
+      {remoteEntries.map(([peerId, entry]) => {
+        const media = remoteMediaState(participants, peerId, entry);
+        return (
+          <div key={peerId} className="relative bg-neutral-900/80 rounded-lg overflow-hidden">
+            <RemoteVideoTile
+              stream={entry.stream}
+              username={entry.username}
+              isMuted={media.isMuted}
+              isVideoOff={media.isVideoOff}
+            />
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -444,12 +455,12 @@ export default function VideoCallModal({
               <RemoteVideoTile
                 stream={remoteStreamEntries[0][1].stream}
                 username={remoteStreamEntries[0][1].username}
-                isMuted={false}
-                isVideoOff={!remoteStreamEntries[0][1].stream}
+                isMuted={remoteMediaState(participants, remoteStreamEntries[0][0], remoteStreamEntries[0][1]).isMuted}
+                isVideoOff={remoteMediaState(participants, remoteStreamEntries[0][0], remoteStreamEntries[0][1]).isVideoOff}
               />
             ) : (
               // Multiple remote participants - grid
-              <RemoteVideoGrid remoteStreams={remoteStreams} />
+              <RemoteVideoGrid remoteStreams={remoteStreams} participants={participants} />
             )
           ) : (
             // No remote participants yet - show waiting screen

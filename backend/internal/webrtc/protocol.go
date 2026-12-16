@@ -22,6 +22,7 @@ const (
 	EventTypeCallReady      = "call.ready"       // Sent when participant is ready for offer
 	EventTypeCallMuteUpdate = "call.mute_update" // Sent when participant toggles mute/video
 	EventTypeCallMigration  = "call.migration"   // Sent when P2P call migrates to SFU
+	EventTypeCallDiag       = "call.diag"        // Client-side diagnostics, logged by the server and never relayed
 
 	// SFU Events
 	// Note: EventTypeSFUJoin exists for completeness but the frontend always sends

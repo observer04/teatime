@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderHook, act } from '@testing-library/react';
-import { useWebRTC, isPolitePeer } from '../useWebRTC';
+import { useWebRTC, isPolitePeer, sendSignal, flushOutbox } from '../useWebRTC';
 import wsService from '../../services/websocket';
 
 // --- Mocks ---
@@ -47,6 +47,10 @@ class MockRTCPeerConnection {
   removeTrack(_sender) {}
   
   getSenders() { return []; }
+
+  addEventListener() {}
+
+  async getStats() { return new Map(); }
 
   close() {
     this.connectionState = 'closed';
@@ -259,14 +263,107 @@ describe('useWebRTC', () => {
       expect(wsService.send).not.toHaveBeenCalledWith('call.answer', expect.anything());
     }, 15000);
 
-    it('answers an offer that arrives before the peer connection exists', async () => {
+    it('queues an offer that arrives before call.config and answers it once the connection exists', async () => {
       const { result } = renderHook(() => useWebRTC(LOW));
       await act(async () => { await result.current.joinCall('room-1', false); });
       wsService.send.mockClear();
 
       await act(async () => { await wsCallbacks['call.offer']({ ...glareOffer(HIGH), from_name: 'peer' }); });
+      expect(wsService.send).not.toHaveBeenCalledWith('call.answer', expect.anything());
+      expect(MockRTCPeerConnection.instances).toHaveLength(0);
 
+      await act(async () => {
+        await wsCallbacks['call.config']({
+          room_id: 'room-1',
+          mode: 'p2p',
+          ice_servers: [{ urls: 'turn:turn.example:3478', username: 'u', credential: 'c' }],
+          participants: [{ user_id: LOW, username: 'me' }, { user_id: HIGH, username: 'peer' }],
+        });
+      });
+
+      // One connection, built with the call's ICE servers and the local tracks.
+      expect(MockRTCPeerConnection.instances).toHaveLength(1);
+      const pc = MockRTCPeerConnection.instances[0];
+      expect(pc.config.iceServers.some((server) => server.urls === 'turn:turn.example:3478')).toBe(true);
+      expect(pc.tracks.size).toBe(1);
       expect(wsService.send).toHaveBeenCalledWith('call.answer', expect.objectContaining({ target_id: HIGH }));
+    }, 15000);
+
+    it('an idle client ignores offers, answers and candidates for calls it has not joined', async () => {
+      renderHook(() => useWebRTC(LOW));
+      wsService.send.mockClear();
+
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(HIGH)); });
+      await act(async () => { await wsCallbacks['call.answer']({ room_id: 'room-1', from_id: HIGH, sdp: '{}' }); });
+      await act(async () => {
+        await wsCallbacks['call.ice_candidate']({ room_id: 'room-1', from_id: HIGH, candidate: JSON.stringify({ candidate: 'x' }) });
+      });
+
+      expect(MockRTCPeerConnection.instances).toHaveLength(0);
+      expect(wsService.send).not.toHaveBeenCalled();
+    });
+
+    it('ignores signaling addressed to a different room than the one it joined', async () => {
+      const { result } = renderHook(() => useWebRTC(LOW));
+      await act(async () => { await result.current.joinCall('room-1', false); });
+      wsService.send.mockClear();
+
+      await act(async () => { await wsCallbacks['call.offer']({ ...glareOffer(HIGH), room_id: 'room-2' }); });
+
+      expect(MockRTCPeerConnection.instances).toHaveLength(0);
+      expect(wsService.send).not.toHaveBeenCalledWith('call.answer', expect.anything());
+    }, 15000);
+
+    it('stops ringing when the same user answers on another device', async () => {
+      const { result } = renderHook(() => useWebRTC(LOW));
+      await act(async () => {
+        wsCallbacks['call.incoming']({ call_id: 'c1', conversation_id: 'room-1', caller: { user_id: HIGH, username: 'peer' }, call_type: 'video' });
+      });
+      expect(result.current.incomingCall).not.toBeNull();
+
+      await act(async () => { wsCallbacks['call.answered_elsewhere']({ room_id: 'room-1' }); });
+
+      expect(result.current.incomingCall).toBeNull();
+    });
+
+    it('re-sends an unanswered offer so a lost first offer cannot deadlock the call', async () => {
+      const pc = await joinAloneThenPeerJoins(HIGH, LOW);
+      pc.signalingState = 'stable';
+      vi.useFakeTimers();
+      try {
+        await act(async () => { await pc.onnegotiationneeded(); });
+        pc.signalingState = 'have-local-offer';
+        const offers = () => wsService.send.mock.calls.filter(([type]) => type === 'call.offer');
+        expect(offers()).toHaveLength(1);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3100); });
+        expect(offers()).toHaveLength(2);
+        expect(offers()[1][1]).toMatchObject({ target_id: LOW, sdp: offers()[0][1].sdp });
+
+        // Once the answer arrives the retries stop.
+        pc.signalingState = 'stable';
+        await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+        expect(offers()).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 15000);
+
+    it('does not answer a re-sent copy of an offer it already answered', async () => {
+      const { result } = renderHook(() => useWebRTC(LOW));
+      await act(async () => { await result.current.joinCall('room-1', false); });
+      await act(async () => {
+        await wsCallbacks['call.config']({
+          room_id: 'room-1', mode: 'p2p', ice_servers: [],
+          participants: [{ user_id: LOW, username: 'me' }, { user_id: HIGH, username: 'peer' }],
+        });
+      });
+      wsService.send.mockClear();
+
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(HIGH)); });
+      await act(async () => { await wsCallbacks['call.offer'](glareOffer(HIGH)); });
+
+      expect(wsService.send.mock.calls.filter(([type]) => type === 'call.answer')).toHaveLength(1);
     }, 15000);
 
     it('keeps applying remote ICE candidates after an offer was ignored', async () => {
@@ -285,5 +382,29 @@ describe('useWebRTC', () => {
 
       expect(addSpy).toHaveBeenCalledTimes(1);
     }, 15000);
+  });
+
+  describe('signaling while the socket is down', () => {
+    it('holds messages the socket refused and replays them in order once it is back', () => {
+      const outbox = [];
+      wsService.send.mockReturnValue(false);
+      expect(sendSignal(outbox, 'call.ice_candidate', { n: 1 })).toBe(false);
+      expect(sendSignal(outbox, 'call.ice_candidate', { n: 2 })).toBe(false);
+      expect(outbox).toHaveLength(2);
+
+      wsService.send.mockClear();
+      wsService.send.mockReturnValue(true);
+      flushOutbox(outbox);
+
+      expect(outbox).toHaveLength(0);
+      expect(wsService.send.mock.calls.map(([, payload]) => payload.n)).toEqual([1, 2]);
+    });
+
+    it('sends straight through when the socket accepts the message', () => {
+      const outbox = [];
+      wsService.send.mockReturnValue(true);
+      expect(sendSignal(outbox, 'call.answer', { n: 1 })).toBe(true);
+      expect(outbox).toHaveLength(0);
+    });
   });
 });
