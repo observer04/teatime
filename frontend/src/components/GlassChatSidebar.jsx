@@ -1,20 +1,22 @@
 import { useState } from "react"
-import { Search, MoreVertical, SquarePlus, Users, Star, CheckSquare, BookOpen, LogOut, ImageIcon, MessageSquarePlus, Archive, ArchiveRestore } from "lucide-react"
+import { Search, MoreVertical, SquarePlus, Users, Star, BookOpen, LogOut, ImageIcon, MessageSquarePlus, Archive, ArchiveRestore, BellOff } from "lucide-react"
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar"
+import { avatarGradient, initialsFor, userDisplayName } from "../lib/conversationInfo"
 
-export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [], onLogout, onNewGroup, onNewChat, onOpenStarred, onMarkAllRead, isMobile = false, isArchiveView = false, onArchive, onUnarchive }) {
+export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [], onLogout, onNewGroup, onNewChat, onOpenStarred, onMarkAllRead, isMobile = false, isArchiveView = false, onArchive, onUnarchive, mutedIds }) {
   const [activeFilter, setActiveFilter] = useState("All")
   const [searchQuery, setSearchQuery] = useState("")
   const [showMenu, setShowMenu] = useState(false)
   const [contextMenu, setContextMenu] = useState({ show: false, x: 0, y: 0, conversationId: null })
 
-  const filterTabs = ["All", "Unread", "Favourites", "Groups"]
+  const filterTabs = ["All", "Unread", "Groups"]
 
   const filteredConversations = conversations.filter(conv => {
     if (searchQuery) {
       const searchLower = searchQuery.toLowerCase()
       return (conv.title?.toLowerCase().includes(searchLower) ||
-              conv.other_user?.username?.toLowerCase().includes(searchLower))
+              conv.other_user?.username?.toLowerCase().includes(searchLower) ||
+              conv.other_user?.display_name?.toLowerCase().includes(searchLower))
     }
     
     if (activeFilter === "Groups") {
@@ -22,9 +24,6 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
     }
     if (activeFilter === "Unread") {
       return conv.unread_count > 0
-    }
-    if (activeFilter === "Favourites") {
-      return conv.is_pinned
     }
     return true
   })
@@ -88,10 +87,6 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
                   <Star className="w-4 h-4" />
                   <span>Starred messages</span>
                 </button>
-                <button className="w-full flex items-center gap-3 px-4 py-2 hover:bg-secondary text-left">
-                  <CheckSquare className="w-4 h-4" />
-                  <span>Select chats</span>
-                </button>
                 <button onClick={() => { onMarkAllRead?.(); setShowMenu(false); }} className="w-full flex items-center gap-3 px-4 py-2 hover:bg-secondary text-left">
                   <BookOpen className="w-4 h-4" />
                   <span>Mark all as read</span>
@@ -114,7 +109,7 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Ask Meta AI or Search"
+            placeholder="Search chats"
             className="w-full pl-9 pr-4 py-2 bg-secondary rounded-lg text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-1 focus:ring-primary text-foreground"
           />
         </div>
@@ -139,8 +134,8 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
       <div className="flex-1 overflow-y-auto">
         {filteredConversations.map((conv) => {
           const displayName = conv.type === 'group' 
-            ? conv.title 
-            : (conv.other_user?.username || 'Unknown')
+            ? (conv.title || 'Group')
+            : userDisplayName(conv.other_user)
           const avatar = conv.type === 'group' 
             ? conv.avatar_url 
             : conv.other_user?.avatar_url
@@ -164,8 +159,11 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
             >
               <Avatar className="w-12 h-12 flex-shrink-0">
                 <AvatarImage src={avatar || "/placeholder.svg"} alt={displayName} />
-                <AvatarFallback className="bg-secondary text-secondary-foreground">
-                  {displayName.split(" ").map(n => n[0]).join("").slice(0, 2).toUpperCase()}
+                <AvatarFallback
+                  className="text-white font-medium"
+                  style={{ background: avatarGradient(conv.id) }}
+                >
+                  {initialsFor(displayName)}
                 </AvatarFallback>
               </Avatar>
               
@@ -193,18 +191,16 @@ export function GlassChatSidebar({ activeChat, onChatSelect, conversations = [],
                       </span>
                     )}
                   </div>
-                  {conv.unread_count > 0 && (
-                    <span className="min-w-[20px] h-5 flex items-center justify-center px-1.5 text-xs font-medium bg-primary text-primary-foreground rounded-full flex-shrink-0">
-                      {conv.unread_count}
-                    </span>
-                  )}
-                  {conv.is_pinned && conv.unread_count === 0 && (
-                    <div className="w-4 h-4 flex-shrink-0">
-                      <svg viewBox="0 0 24 24" fill="currentColor" className="w-4 h-4 text-muted-foreground">
-                        <path d="M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3v2h5.97v7l1 1 1-1v-7H19v-2c-1.66 0-3-1.34-3-3z"/>
-                      </svg>
-                    </div>
-                  )}
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    {mutedIds?.has(conv.id) && <BellOff className="w-3.5 h-3.5 text-muted-foreground" aria-label="Muted" />}
+                    {conv.unread_count > 0 && (
+                      <span className={`min-w-[20px] h-5 flex items-center justify-center px-1.5 text-xs font-medium rounded-full ${
+                        mutedIds?.has(conv.id) ? "bg-muted text-muted-foreground" : "bg-primary text-primary-foreground"
+                      }`}>
+                        {conv.unread_count}
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
             </button>

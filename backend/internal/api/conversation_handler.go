@@ -97,6 +97,10 @@ func (h *ConversationHandler) CreateConversation(w http.ResponseWriter, r *http.
 			return
 		}
 		if existing != nil {
+			// Populate OtherUser so the client can render the DM header without a second fetch
+			if otherUser, err := h.convs.GetOtherDMUser(r.Context(), existing.ID, userID); err == nil {
+				existing.OtherUser = otherUser
+			}
 			writeJSON(w, http.StatusOK, existing)
 			return
 		}
@@ -272,6 +276,9 @@ func (h *ConversationHandler) GetConversation(w http.ResponseWriter, r *http.Req
 		otherUser, err := h.convs.GetOtherDMUser(r.Context(), convID, userID)
 		if err == nil {
 			conv.OtherUser = otherUser
+			if blocked, err := h.convs.HasBlocked(r.Context(), userID, otherUser.ID); err == nil {
+				conv.BlockedByMe = blocked
+			}
 		} else {
 			h.logger.Warn("failed to fetch other user for DM", "error", err)
 		}
@@ -412,6 +419,20 @@ func (h *ConversationHandler) RemoveMember(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	conv, err := h.convs.GetByID(r.Context(), convID)
+	if err != nil {
+		if errors.Is(err, domain.ErrConversationNotFound) {
+			writeError(w, http.StatusNotFound, "conversation not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get conversation")
+		return
+	}
+	if conv.Type != domain.ConversationTypeGroup {
+		writeError(w, http.StatusBadRequest, "cannot remove members from a DM")
+		return
+	}
+
 	if err := h.convs.RemoveMember(r.Context(), convID, targetUserID); err != nil {
 		h.logger.Error("remove member failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to remove member")
@@ -425,19 +446,32 @@ func (h *ConversationHandler) RemoveMember(w http.ResponseWriter, r *http.Reques
 		}
 	}
 
+	// If the last admin left, hand the group to its longest-standing member so it stays manageable.
+	if callerRole == domain.MemberRoleAdmin && userID == targetUserID {
+		if admins, err := h.convs.CountAdmins(r.Context(), convID); err == nil && admins == 0 {
+			if promotedID, err := h.convs.PromoteOldestMember(r.Context(), convID); err == nil && promotedID != uuid.Nil {
+				if promoted, err := h.users.GetByID(r.Context(), promotedID); err == nil && h.broadcaster != nil {
+					if err := h.broadcaster.BroadcastMemberUpdated(r.Context(), convID, promotedID, promoted.Username, string(domain.MemberRoleAdmin), userID); err != nil {
+						h.logger.Error("failed to broadcast member updated", "error", err)
+					}
+				}
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{"status": "member removed"})
 }
 
 // UpdateConversation godoc
 //
 //	@Summary		Update conversation
-//	@Description	Update conversation title or settings
+//	@Description	Update a group's title and/or description (admins only)
 //	@Tags			conversations
 //	@Accept			json
 //	@Produce		json
 //	@Security		BearerAuth
 //	@Param			id	path		string	true	"Conversation ID"
-//	@Param			request	body		object{title=string}	true	"Update details"
+//	@Param			request	body		object{title=string,description=string}	true	"Fields to update; omitted fields are unchanged"
 //	@Success		200	{object}	domain.Conversation
 //	@Failure		400	{object}	map[string]string
 //	@Failure		401	{object}	map[string]string
@@ -456,20 +490,17 @@ func (h *ConversationHandler) UpdateConversation(w http.ResponseWriter, r *http.
 	}
 
 	var input struct {
-		Title string `json:"title"`
+		Title       *string `json:"title"`
+		Description *string `json:"description"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 
-	// Validate title
-	if input.Title == "" {
-		writeError(w, http.StatusBadRequest, "title is required")
-		return
-	}
-	if len(input.Title) > 100 {
-		writeError(w, http.StatusBadRequest, "title too long (max 100)")
+	update, err := validateConversationUpdate(input.Title, input.Description)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -485,11 +516,11 @@ func (h *ConversationHandler) UpdateConversation(w http.ResponseWriter, r *http.
 	}
 
 	if callerRole != domain.MemberRoleAdmin {
-		writeError(w, http.StatusForbidden, "only admins can rename the group")
+		writeError(w, http.StatusForbidden, "only admins can edit the group")
 		return
 	}
 
-	if err := h.convs.UpdateTitle(r.Context(), convID, input.Title); err != nil {
+	if err := h.convs.UpdateDetails(r.Context(), convID, update.Title, update.Description); err != nil {
 		if errors.Is(err, domain.ErrConversationNotFound) {
 			writeError(w, http.StatusNotFound, "conversation not found")
 			return
@@ -497,13 +528,6 @@ func (h *ConversationHandler) UpdateConversation(w http.ResponseWriter, r *http.
 		h.logger.Error("update conversation failed", "error", err)
 		writeError(w, http.StatusInternalServerError, "failed to update conversation")
 		return
-	}
-
-	// Broadcast the title update
-	if h.broadcaster != nil {
-		if err := h.broadcaster.BroadcastRoomUpdated(r.Context(), convID, input.Title, userID); err != nil {
-			h.logger.Error("failed to broadcast room updated", "error", err)
-		}
 	}
 
 	// Fetch updated conversation
@@ -514,7 +538,126 @@ func (h *ConversationHandler) UpdateConversation(w http.ResponseWriter, r *http.
 		return
 	}
 
+	// Broadcast the update with the stored title and (if it was part of this request) description
+	if h.broadcaster != nil {
+		var description *string
+		if update.Description != nil {
+			description = &conv.Description
+		}
+		if err := h.broadcaster.BroadcastRoomUpdated(r.Context(), convID, conv.Title, description, userID); err != nil {
+			h.logger.Error("failed to broadcast room updated", "error", err)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, conv)
+}
+
+// UpdateMemberRole godoc
+//
+//	@Summary		Change a member's role
+//	@Description	Promote a member to admin or demote an admin to member (admins only)
+//	@Tags			conversations
+//	@Accept			json
+//	@Produce		json
+//	@Security		BearerAuth
+//	@Param			id	path		string	true	"Conversation ID"
+//	@Param			userId	path		string	true	"Target user ID"
+//	@Param			request	body		object{role=string}	true	"New role: admin or member"
+//	@Success		200	{object}	map[string]string
+//	@Failure		400	{object}	map[string]string
+//	@Failure		403	{object}	map[string]string
+//	@Router			/conversations/{id}/members/{userId} [patch]
+func (h *ConversationHandler) UpdateMemberRole(w http.ResponseWriter, r *http.Request) {
+	userID, ok := auth.GetUserID(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	convID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid conversation ID")
+		return
+	}
+	targetID, err := uuid.Parse(r.PathValue("userId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user ID")
+		return
+	}
+
+	var input struct {
+		Role string `json:"role"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	newRole := domain.MemberRole(strings.ToLower(strings.TrimSpace(input.Role)))
+
+	callerRole, err := h.convs.GetMemberRole(r.Context(), convID, userID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotMember) {
+			writeError(w, http.StatusForbidden, "not a member of this conversation")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to check membership")
+		return
+	}
+
+	conv, err := h.convs.GetByID(r.Context(), convID)
+	if err != nil {
+		if errors.Is(err, domain.ErrConversationNotFound) {
+			writeError(w, http.StatusNotFound, "conversation not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to get conversation")
+		return
+	}
+	if conv.Type != domain.ConversationTypeGroup {
+		writeError(w, http.StatusBadRequest, "roles only apply to groups")
+		return
+	}
+
+	targetRole, err := h.convs.GetMemberRole(r.Context(), convID, targetID)
+	if err != nil {
+		if errors.Is(err, domain.ErrNotMember) {
+			writeError(w, http.StatusNotFound, "user is not a member of this conversation")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to check membership")
+		return
+	}
+
+	adminCount, err := h.convs.CountAdmins(r.Context(), convID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check admins")
+		return
+	}
+
+	if rerr := checkRoleChange(callerRole, targetRole, newRole, adminCount); rerr != nil {
+		writeError(w, rerr.Status, rerr.Message)
+		return
+	}
+
+	if targetRole != newRole {
+		if err := h.convs.UpdateMemberRole(r.Context(), convID, targetID, newRole); err != nil {
+			h.logger.Error("update member role failed", "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to update role")
+			return
+		}
+
+		if h.broadcaster != nil {
+			username := ""
+			if target, err := h.users.GetByID(r.Context(), targetID); err == nil {
+				username = target.Username
+			}
+			if err := h.broadcaster.BroadcastMemberUpdated(r.Context(), convID, targetID, username, string(newRole), userID); err != nil {
+				h.logger.Error("failed to broadcast member updated", "error", err)
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]string{"status": "role updated", "role": string(newRole)})
 }
 
 // ============================================================================

@@ -238,11 +238,28 @@ class ApiService {
     });
   }
 
-  async updateConversation(conversationId, title) {
+  // `changes` may carry { title } and/or { description }; omitted fields are left unchanged.
+  async updateConversation(conversationId, changes) {
+    const body = typeof changes === 'string' ? { title: changes } : changes;
     return this.request(`/conversations/${conversationId}`, {
       method: 'PATCH',
-      body: JSON.stringify({ title }),
+      body: JSON.stringify(body),
     });
+  }
+
+  async updateMemberRole(conversationId, userId, role) {
+    return this.request(`/conversations/${conversationId}/members/${userId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    });
+  }
+
+  async blockUser(username) {
+    return this.request(`/blocks/${encodeURIComponent(username)}`, { method: 'POST' });
+  }
+
+  async unblockUser(username) {
+    return this.request(`/blocks/${encodeURIComponent(username)}`, { method: 'DELETE' });
   }
 
   async addMember(conversationId, userId) {

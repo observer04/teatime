@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { X, Star } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import api from '../services/api';
+import { initialsFor, userDisplayName } from '../lib/conversationInfo';
 
 export default function StarredMessagesModal({ isOpen, onClose, onMessageClick }) {
   const [messages, setMessages] = useState([]);
@@ -92,15 +93,15 @@ export default function StarredMessagesModal({ isOpen, onClose, onMessageClick }
                   className="w-full flex items-start gap-3 p-4 hover:bg-secondary transition-colors text-left"
                 >
                   <Avatar className="w-10 h-10 flex-shrink-0">
-                    <AvatarImage src={message.sender?.avatar_url} alt={message.sender?.username} />
+                    <AvatarImage src={message.sender?.avatar_url} alt={userDisplayName(message.sender)} />
                     <AvatarFallback className="bg-secondary text-secondary-foreground">
-                      {(message.sender?.username || 'U').slice(0, 2).toUpperCase()}
+                      {initialsFor(userDisplayName(message.sender))}
                     </AvatarFallback>
                   </Avatar>
                   <div className="flex-1 min-w-0">
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-medium text-sm">
-                        {message.sender?.username || 'Unknown'}
+                        {userDisplayName(message.sender)}
                       </span>
                       <span className="text-xs text-muted-foreground">
                         {formatDate(message.created_at)}

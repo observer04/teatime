@@ -9,7 +9,7 @@ const NewGroupModal = React.lazy(() => import('./NewGroupModal'));
 const NewChatModal = React.lazy(() => import('./NewChatModal'));
 const StarredMessagesModal = React.lazy(() => import('./StarredMessagesModal'));
 const SearchModal = React.lazy(() => import('./SearchModal'));
-const MembersPanel = React.lazy(() => import('./MembersPanel'));
+const ConversationInfoPanel = React.lazy(() => import('./ConversationInfoPanel'));
 const VideoCallModal = React.lazy(() => import('./VideoCallModal'));
 const IncomingCallModal = React.lazy(() => import('./IncomingCallModal'));
 const ProfileModal = React.lazy(() => import('./ProfileModal'));
@@ -18,6 +18,9 @@ import { CallsTab } from './CallsTab';
 import api from '../services/api';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { useWebRTC } from '../hooks/useWebRTC';
+import { useConversationDetails, useConversationEvents } from '../hooks/useConversationDetails';
+import { useMutedConversations } from '../lib/mutedChats';
+import { buildChatMenuItems, userDisplayName } from '../lib/conversationInfo';
 
 function useIsMobile(breakpoint = 768) {
   const [isMobile, setIsMobile] = React.useState(window.innerWidth < breakpoint);
@@ -54,13 +57,14 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
   const [showSearchModal, setShowSearchModal] = React.useState(false);
   const [showArchivedChats, setShowArchivedChats] = React.useState(false);
   const [archivedConversations, setArchivedConversations] = React.useState([]);
-  const [showMembersPanel, setShowMembersPanel] = React.useState(false);
+  const [infoPanelView, setInfoPanelView] = React.useState(null); // null = closed, else the view to open
   const [showMobileChat, setShowMobileChat] = React.useState(false);
   const [showProfileModal, setShowProfileModal] = React.useState(false);
   const [currentUser, setCurrentUser] = React.useState(user);
   const [encryptionInfo, setEncryptionInfo] = React.useState(null);
 
   const isMobile = useIsMobile();
+  const { mutedIds, toggleMuted } = useMutedConversations();
 
   const handleIncomingMessage = React.useCallback((message) => {
     setConversations((previous) => previous.map((conversation) => {
@@ -187,11 +191,13 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     };
   }, [currentConversation, encryptionError, encryptionReady, getSecurityInfo]);
 
-  const handleChatSelect = async (chatId) => {
-    const conversation = conversations.find((item) => item.id === chatId)
+  const handleChatSelect = async (chatId, knownConversation = null) => {
+    const conversation = knownConversation
+      || conversations.find((item) => item.id === chatId)
       || archivedConversations.find((item) => item.id === chatId);
     if (!conversation) return;
 
+    setInfoPanelView(null);
     setCurrentConversation(conversation);
     setConversations((previous) => previous.map((item) => (
       item.id === chatId ? { ...item, unread_count: 0 } : item
@@ -215,6 +221,74 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     }
   };
 
+  const { details: conversationDetails, loading: detailsLoading, refresh: refreshDetails, patchDetails } = useConversationDetails(currentConversation?.id);
+
+  const leaveCurrentConversation = React.useCallback((conversationId) => {
+    setInfoPanelView(null);
+    setConversations((previous) => previous.filter((item) => item.id !== conversationId));
+    setCurrentConversation((previous) => (previous?.id === conversationId ? null : previous));
+    setShowMobileChat(false);
+  }, []);
+
+  useConversationEvents({
+    userId: user.id,
+    conversations,
+    setConversations,
+    onRemovedSelf: leaveCurrentConversation,
+    onNeedsReload: () => void loadConversations(),
+  });
+
+  // Keep the open chat's title/description/member count in step with the list (renames, joins, leaves).
+  React.useEffect(() => {
+    setCurrentConversation((previous) => {
+      const fresh = previous && conversations.find((item) => item.id === previous.id);
+      if (!fresh) return previous;
+      const changed = ['title', 'description', 'member_count'].some((key) => fresh[key] !== previous[key]);
+      return changed ? { ...previous, title: fresh.title, description: fresh.description, member_count: fresh.member_count } : previous;
+    });
+  }, [conversations]);
+
+  const handlePatchConversation = (patch) => {
+    patchDetails(patch);
+    setConversations((previous) => previous.map((item) => (
+      item.id === currentConversation?.id ? { ...item, ...patch } : item
+    )));
+  };
+
+  const handleOpenDirectMessage = async (userId) => {
+    try {
+      const dm = await api.createConversation('dm', [userId]);
+      const full = await api.getConversation(dm.id);
+      const conversation = { ...dm, ...full };
+      setConversations((previous) => (
+        previous.some((item) => item.id === conversation.id) ? previous : [conversation, ...previous]
+      ));
+      await handleChatSelect(conversation.id, conversation);
+    } catch (error) {
+      alert(error.message || 'Could not open this chat.');
+    }
+  };
+
+  const isArchivedChat = archivedConversations.some((item) => item.id === currentConversation?.id);
+
+  const handleChatMenuSelect = (action) => {
+    if (!currentConversation) return;
+    const id = currentConversation.id;
+    switch (action) {
+      case 'info': setInfoPanelView('main'); break;
+      case 'search': setShowSearchModal(true); break;
+      case 'mute': toggleMuted(id); break;
+      case 'starred': setInfoPanelView('starred'); break;
+      case 'exit': setInfoPanelView('exit'); break;
+      case 'block': setInfoPanelView('block'); break;
+      case 'archive':
+        void (isArchivedChat ? handleUnarchiveConversation(id) : handleArchiveConversation(id));
+        setShowMobileChat(false);
+        break;
+      default:
+    }
+  };
+
   const handleSendMessage = async (content, attachmentId = null, encryptedAttachment = null) => {
     if (!currentConversation) return;
 
@@ -233,9 +307,8 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     if (!conversations.some((item) => item.id === conversation.id)) {
       setConversations((previous) => [conversation, ...previous]);
     }
-    setCurrentConversation(conversation);
-    joinRoom(conversation.id);
     setShowNewChatModal(false);
+    void handleChatSelect(conversation.id, conversation);
   };
 
   const handleGroupCreated = (conversation) => {
@@ -360,15 +433,21 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
     ? (messages[currentConversation.id] || [])
     : [];
 
+  // Realtime messages only carry a username; resolve display names/avatars from the member list.
+  const memberLookup = new Map((conversationDetails?.members || []).map((member) => [member.id, member]));
+
   const transformedMessages = currentMessages.map((message) => {
     const encryptedAttachment = message.e2ee_attachment;
+    const senderId = message.user_id || message.sender_id;
+    const knownMember = memberLookup.get(senderId);
     return {
       id: message.id,
       clientMessageId: message.client_message_id,
       sender: {
-        id: message.user_id || message.sender_id,
-        name: message.username || message.sender?.username || 'Unknown',
-        avatar: message.avatar_url,
+        id: senderId,
+        name: knownMember?.name
+          || (message.sender?.display_name || message.sender?.username || message.username || 'Unknown'),
+        avatar: knownMember?.avatarUrl || message.sender?.avatar_url || message.avatar_url,
       },
       content: message.body_text || message.content,
       timestamp: new Date(message.created_at),
@@ -389,8 +468,8 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
   const currentChat = currentConversation
     ? {
         name: currentConversation.type === 'group'
-          ? currentConversation.title
-          : (currentConversation.other_user?.display_name || currentConversation.other_user?.username || 'Unknown'),
+          ? (currentConversation.title || 'Group')
+          : userDisplayName(currentConversation.other_user),
         status: null,
         avatar: currentConversation.type === 'group'
           ? currentConversation.avatar_url
@@ -461,6 +540,7 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             isArchiveView={showArchivedChats}
             onArchive={handleArchiveConversation}
             onUnarchive={handleUnarchiveConversation}
+            mutedIds={mutedIds}
           />
         )}
       </div>
@@ -472,14 +552,21 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
               {...currentChat}
               onSearch={() => setShowSearchModal(true)}
               onBack={isMobile ? handleMobileBack : undefined}
-              onMembersClick={() => setShowMembersPanel(true)}
+              onInfoClick={() => setInfoPanelView('main')}
+              menuItems={buildChatMenuItems({
+                isGroup: currentChat.isChannel,
+                isMuted: mutedIds.has(currentConversation.id),
+                isArchived: isArchivedChat,
+                isBlocked: Boolean(conversationDetails?.blocked_by_me),
+              })}
+              onMenuSelect={handleChatMenuSelect}
               onVideoCall={handleStartVideoCall}
               onAudioCall={handleStartAudioCall}
               encryptionInfo={isEncryptedDM ? encryptionInfo : null}
-              onEncryptionInfo={handleEncryptionInfo}
             />
             <GlassChatMessages
               messages={transformedMessages}
+              showSenderNames={currentChat.isChannel}
               onMessageDeleted={(message) => {
                 if (currentConversation) {
                   setMessages((previous) => ({
@@ -508,6 +595,32 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
           </div>
         )}
       </main>
+
+      {infoPanelView && currentConversation && (
+        <React.Suspense fallback={null}>
+          <ConversationInfoPanel
+            key={`${currentConversation.id}:${infoPanelView}`}
+            initialView={infoPanelView}
+            conversation={currentConversation}
+            details={conversationDetails}
+            detailsLoading={detailsLoading}
+            user={user}
+            messages={currentMessages}
+            decryptMessages={decryptMessages}
+            isMuted={mutedIds.has(currentConversation.id)}
+            onToggleMute={() => toggleMuted(currentConversation.id)}
+            onClose={() => setInfoPanelView(null)}
+            onAudioCall={handleStartAudioCall}
+            onVideoCall={handleStartVideoCall}
+            onSearch={() => setShowSearchModal(true)}
+            onEncryptionInfo={handleEncryptionInfo}
+            onRefresh={refreshDetails}
+            onPatched={handlePatchConversation}
+            onExitGroup={leaveCurrentConversation}
+            onOpenDirectMessage={handleOpenDirectMessage}
+          />
+        </React.Suspense>
+      )}
 
       <React.Suspense fallback={null}>
         {showNewGroupModal && (
@@ -542,35 +655,6 @@ export default function GlassmorphismChatLayout({ user, token, onLogout }) {
             conversationId={currentConversation?.id}
             localMessages={currentConversation?.type === 'dm' ? currentMessages : null}
             onMessageClick={handleSearchMessageClick}
-          />
-        )}
-
-        {showMembersPanel && (
-          <MembersPanel
-            isOpen={showMembersPanel}
-            onClose={() => setShowMembersPanel(false)}
-            conversation={currentConversation}
-            currentUserId={user.id}
-            onMemberAdded={() => {
-              if (currentConversation) {
-                setCurrentConversation((previous) => ({
-                  ...previous,
-                  member_count: (previous.member_count || 0) + 1,
-                }));
-              }
-            }}
-            onMemberRemoved={(member) => {
-              if (member.left) {
-                setCurrentConversation(null);
-                setShowMobileChat(false);
-                void loadConversations();
-              } else if (currentConversation) {
-                setCurrentConversation((previous) => ({
-                  ...previous,
-                  member_count: Math.max((previous.member_count || 1) - 1, 1),
-                }));
-              }
-            }}
           />
         )}
 

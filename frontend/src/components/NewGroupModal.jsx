@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { X, Search, Users, Check } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import api from '../services/api';
+import { initialsFor, userDisplayName } from '../lib/conversationInfo';
 
 export default function NewGroupModal({ isOpen, onClose, onGroupCreated }) {
   const [step, setStep] = useState(1); // 1: select members, 2: set name
@@ -149,7 +150,7 @@ export default function NewGroupModal({ isOpen, onClose, onGroupCreated }) {
                       key={user.id}
                       className="flex items-center gap-2 px-3 py-1.5 bg-primary/10 rounded-full"
                     >
-                      <span className="text-sm font-medium">{user.username}</span>
+                      <span className="text-sm font-medium">{userDisplayName(user)}</span>
                       <button
                         onClick={() => toggleUserSelection(user)}
                         className="p-0.5 hover:bg-primary/20 rounded-full"
@@ -175,11 +176,12 @@ export default function NewGroupModal({ isOpen, onClose, onGroupCreated }) {
                     <Avatar className="w-10 h-10">
                       <AvatarImage src={user.avatar_url} alt={user.username} />
                       <AvatarFallback className="bg-secondary text-secondary-foreground">
-                        {user.username.slice(0, 2).toUpperCase()}
+                        {initialsFor(userDisplayName(user))}
                       </AvatarFallback>
                     </Avatar>
                     <div className="flex-1 text-left">
-                      <div className="font-medium">{user.username}</div>
+                      <div className="font-medium">{userDisplayName(user)}</div>
+                      <div className="text-sm text-muted-foreground">@{user.username}</div>
                       {user.display_name && (
                         <div className="text-sm text-muted-foreground">{user.display_name}</div>
                       )}
@@ -237,10 +239,10 @@ export default function NewGroupModal({ isOpen, onClose, onGroupCreated }) {
                       <Avatar className="w-10 h-10">
                         <AvatarImage src={user.avatar_url} alt={user.username} />
                         <AvatarFallback className="bg-secondary text-secondary-foreground">
-                          {user.username.slice(0, 2).toUpperCase()}
+                          {initialsFor(userDisplayName(user))}
                         </AvatarFallback>
                       </Avatar>
-                      <span className="font-medium">{user.username}</span>
+                      <span className="font-medium">{userDisplayName(user)}</span>
                     </div>
                   ))}
                 </div>

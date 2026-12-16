@@ -17,8 +17,12 @@ type RoomBroadcaster interface {
 	// BroadcastMemberLeft notifies room members that a member left or was removed
 	BroadcastMemberLeft(ctx context.Context, convID, userID uuid.UUID, username string, removedBy uuid.UUID) error
 
-	// BroadcastRoomUpdated notifies room members that the conversation was updated
-	BroadcastRoomUpdated(ctx context.Context, convID uuid.UUID, title string, updatedBy uuid.UUID) error
+	// BroadcastMemberUpdated notifies room members that a member's role changed
+	BroadcastMemberUpdated(ctx context.Context, convID, userID uuid.UUID, username, role string, updatedBy uuid.UUID) error
+
+	// BroadcastRoomUpdated notifies room members that the conversation was updated.
+	// A nil description means the description did not change.
+	BroadcastRoomUpdated(ctx context.Context, convID uuid.UUID, title string, description *string, updatedBy uuid.UUID) error
 
 	// BroadcastMessageDeleted notifies room members that a message was deleted
 	BroadcastMessageDeleted(ctx context.Context, messageID, convID, deletedBy uuid.UUID) error
@@ -42,7 +46,12 @@ func (b *PubSubBroadcaster) BroadcastMemberJoined(ctx context.Context, convID, u
 		Role:           role,
 		AddedBy:        addedBy,
 	}
-	return b.broadcast(ctx, convID, EventTypeMemberJoined, payload)
+	if err := b.broadcast(ctx, convID, EventTypeMemberJoined, payload); err != nil {
+		return err
+	}
+	// The new member's sockets are not in the room yet, so also notify them directly
+	// so their conversation list can pick up the group.
+	return b.broadcastToUser(ctx, userID, EventTypeMemberJoined, payload)
 }
 
 func (b *PubSubBroadcaster) BroadcastMemberLeft(ctx context.Context, convID, userID uuid.UUID, username string, removedBy uuid.UUID) error {
@@ -55,10 +64,22 @@ func (b *PubSubBroadcaster) BroadcastMemberLeft(ctx context.Context, convID, use
 	return b.broadcast(ctx, convID, EventTypeMemberLeft, payload)
 }
 
-func (b *PubSubBroadcaster) BroadcastRoomUpdated(ctx context.Context, convID uuid.UUID, title string, updatedBy uuid.UUID) error {
+func (b *PubSubBroadcaster) BroadcastMemberUpdated(ctx context.Context, convID, userID uuid.UUID, username, role string, updatedBy uuid.UUID) error {
+	payload := MemberUpdatedPayload{
+		ConversationID: convID,
+		UserID:         userID,
+		Username:       username,
+		Role:           role,
+		UpdatedBy:      updatedBy,
+	}
+	return b.broadcast(ctx, convID, EventTypeMemberUpdated, payload)
+}
+
+func (b *PubSubBroadcaster) BroadcastRoomUpdated(ctx context.Context, convID uuid.UUID, title string, description *string, updatedBy uuid.UUID) error {
 	payload := RoomUpdatedPayload{
 		ConversationID: convID,
 		Title:          title,
+		Description:    description,
 		UpdatedBy:      updatedBy,
 	}
 	return b.broadcast(ctx, convID, EventTypeRoomUpdated, payload)
@@ -86,4 +107,14 @@ func (b *PubSubBroadcaster) broadcast(ctx context.Context, convID uuid.UUID, eve
 	}
 
 	return b.ps.Publish(ctx, msg.Topic, msg)
+}
+
+func (b *PubSubBroadcaster) broadcastToUser(ctx context.Context, userID uuid.UUID, eventType string, payload interface{}) error {
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+
+	topic := pubsub.Topics.User(userID.String())
+	return b.ps.Publish(ctx, topic, &pubsub.Message{Topic: topic, Type: eventType, Payload: payloadBytes})
 }

@@ -60,10 +60,10 @@ func (r *ConversationRepository) Create(ctx context.Context, conv *domain.Conver
 func (r *ConversationRepository) GetByID(ctx context.Context, id uuid.UUID) (*domain.Conversation, error) {
 	conv := &domain.Conversation{}
 	err := r.db.Pool.QueryRow(ctx, `
-		SELECT id, type, title, created_by, created_at, updated_at
+		SELECT id, type, title, COALESCE(description, ''), created_by, created_at, updated_at
 		FROM conversations WHERE id = $1
 	`, id).Scan(
-		&conv.ID, &conv.Type, &conv.Title,
+		&conv.ID, &conv.Type, &conv.Title, &conv.Description,
 		&conv.CreatedBy, &conv.CreatedAt, &conv.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -192,6 +192,68 @@ func (r *ConversationRepository) UpdateTitle(ctx context.Context, convID uuid.UU
 	return nil
 }
 
+// UpdateDetails updates a group's title and/or description. A nil argument leaves that field unchanged.
+func (r *ConversationRepository) UpdateDetails(ctx context.Context, convID uuid.UUID, title, description *string) error {
+	result, err := r.db.Pool.Exec(ctx, `
+		UPDATE conversations
+		SET title = COALESCE($2, title),
+		    description = CASE WHEN $3::text IS NULL THEN description ELSE NULLIF($3::text, '') END,
+		    updated_at = NOW()
+		WHERE id = $1 AND type = 'group'
+	`, convID, title, description)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return domain.ErrConversationNotFound
+	}
+	return nil
+}
+
+// UpdateMemberRole changes a member's role. It returns ErrNotMember when the user is not in the conversation.
+func (r *ConversationRepository) UpdateMemberRole(ctx context.Context, convID, userID uuid.UUID, role domain.MemberRole) error {
+	result, err := r.db.Pool.Exec(ctx, `
+		UPDATE conversation_members SET role = $3
+		WHERE conversation_id = $1 AND user_id = $2
+	`, convID, userID, role)
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return domain.ErrNotMember
+	}
+	return nil
+}
+
+// CountAdmins returns how many admins a conversation has.
+func (r *ConversationRepository) CountAdmins(ctx context.Context, convID uuid.UUID) (int, error) {
+	var count int
+	err := r.db.Pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM conversation_members WHERE conversation_id = $1 AND role = 'admin'
+	`, convID).Scan(&count)
+	return count, err
+}
+
+// PromoteOldestMember makes the longest-standing remaining member an admin and returns their ID.
+// It returns uuid.Nil when the conversation has no members left.
+func (r *ConversationRepository) PromoteOldestMember(ctx context.Context, convID uuid.UUID) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := r.db.Pool.QueryRow(ctx, `
+		UPDATE conversation_members SET role = 'admin'
+		WHERE conversation_id = $1 AND user_id = (
+			SELECT user_id FROM conversation_members
+			WHERE conversation_id = $1
+			ORDER BY joined_at ASC, user_id ASC
+			LIMIT 1
+		)
+		RETURNING user_id
+	`, convID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, nil
+	}
+	return id, err
+}
+
 // GetMemberCount returns the number of members in a conversation
 func (r *ConversationRepository) GetMemberCount(ctx context.Context, convID uuid.UUID) (int, error) {
 	var count int
@@ -250,9 +312,11 @@ func (r *ConversationRepository) GetMessages(ctx context.Context, convID uuid.UU
 	if before != nil {
 		rows, err = r.db.Pool.Query(ctx, `
 			SELECT m.id, m.conversation_id, m.sender_id, m.body_text, m.attachment_id, m.created_at,
-			       u.id, u.username, u.display_name, u.avatar_url
+			       u.id, u.username, u.display_name, u.avatar_url,
+			       a.id, a.filename, a.mime_type, a.size_bytes
 			FROM messages m
 			LEFT JOIN users u ON u.id = m.sender_id
+			LEFT JOIN attachments a ON a.id = m.attachment_id
 			WHERE m.conversation_id = $1 AND m.created_at < $2
 			ORDER BY m.created_at DESC
 			LIMIT $3
@@ -260,9 +324,11 @@ func (r *ConversationRepository) GetMessages(ctx context.Context, convID uuid.UU
 	} else {
 		rows, err = r.db.Pool.Query(ctx, `
 			SELECT m.id, m.conversation_id, m.sender_id, m.body_text, m.attachment_id, m.created_at,
-			       u.id, u.username, u.display_name, u.avatar_url
+			       u.id, u.username, u.display_name, u.avatar_url,
+			       a.id, a.filename, a.mime_type, a.size_bytes
 			FROM messages m
 			LEFT JOIN users u ON u.id = m.sender_id
+			LEFT JOIN attachments a ON a.id = m.attachment_id
 			WHERE m.conversation_id = $1
 			ORDER BY m.created_at DESC
 			LIMIT $2
@@ -279,15 +345,30 @@ func (r *ConversationRepository) GetMessages(ctx context.Context, convID uuid.UU
 		var senderID *uuid.UUID
 		var userID *uuid.UUID
 		var username, displayName, avatarURL *string
+		var attID, attFilename, attMime *string
+		var attSize *int64
 
 		err := rows.Scan(
 			&m.ID, &m.ConversationID, &senderID, &m.BodyText, &m.AttachmentID, &m.CreatedAt,
 			&userID, &username, &displayName, &avatarURL,
+			&attID, &attFilename, &attMime, &attSize,
 		)
 		if err != nil {
 			return nil, err
 		}
 		m.SenderID = senderID
+		if attID != nil {
+			// Only the fields the client needs to render the attachment; storage keys stay server-side.
+			m.Attachment = &domain.Attachment{
+				ID:             *attID,
+				ConversationID: m.ConversationID.String(),
+				Filename:       stringValue(attFilename),
+				MimeType:       stringValue(attMime),
+			}
+			if attSize != nil {
+				m.Attachment.SizeBytes = *attSize
+			}
+		}
 		if userID != nil {
 			m.Sender = &domain.PublicUser{
 				ID:          *userID,
@@ -340,6 +421,15 @@ func (r *ConversationRepository) IsBlocked(ctx context.Context, user1, user2 uui
 			   OR (blocker_id = $2 AND blocked_id = $1)
 		)
 	`, user1, user2).Scan(&exists)
+	return exists, err
+}
+
+// HasBlocked reports whether blockerID has blocked blockedID (one direction only).
+func (r *ConversationRepository) HasBlocked(ctx context.Context, blockerID, blockedID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.Pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM blocks WHERE blocker_id = $1 AND blocked_id = $2)
+	`, blockerID, blockedID).Scan(&exists)
 	return exists, err
 }
 
@@ -542,7 +632,8 @@ func (r *ConversationRepository) UnarchiveConversation(ctx context.Context, conv
 // GetArchivedConversations returns all archived conversations for a user
 func (r *ConversationRepository) GetArchivedConversations(ctx context.Context, userID uuid.UUID) ([]domain.Conversation, error) {
 	rows, err := r.db.Pool.Query(ctx, `
-		SELECT c.id, c.type, c.title, c.created_by, c.created_at, c.updated_at, c.archived_at
+		SELECT c.id, c.type, c.title, COALESCE(c.description, ''), c.created_by, c.created_at, c.updated_at, c.archived_at,
+		       (SELECT COUNT(*) FROM conversation_members m WHERE m.conversation_id = c.id)
 		FROM conversations c
 		JOIN conversation_members cm ON cm.conversation_id = c.id
 		WHERE cm.user_id = $1 AND c.archived_at IS NOT NULL
@@ -557,15 +648,28 @@ func (r *ConversationRepository) GetArchivedConversations(ctx context.Context, u
 	for rows.Next() {
 		var c domain.Conversation
 		err := rows.Scan(
-			&c.ID, &c.Type, &c.Title,
+			&c.ID, &c.Type, &c.Title, &c.Description,
 			&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.ArchivedAt,
+			&c.MemberCount,
 		)
 		if err != nil {
 			return nil, err
 		}
 		conversations = append(conversations, c)
 	}
-	return conversations, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// DM rows need the other participant to be renderable (name, avatar).
+	for i := range conversations {
+		if conversations[i].Type == domain.ConversationTypeDM {
+			if other, err := r.GetOtherDMUser(ctx, conversations[i].ID, userID); err == nil {
+				conversations[i].OtherUser = other
+			}
+		}
+	}
+	return conversations, nil
 }
 
 // ============================================================================
@@ -638,7 +742,7 @@ func (r *ConversationRepository) GetUserConversationsWithDetails(ctx context.Con
 			GROUP BY conversation_id
 		)
 		SELECT 
-			c.id, c.type, c.title, c.created_by, c.created_at, c.updated_at, c.archived_at,
+			c.id, c.type, c.title, COALESCE(c.description, ''), c.created_by, c.created_at, c.updated_at, c.archived_at,
 			COALESCE(uc.unread_count, 0) as unread_count,
 			COALESCE(mc.member_count, 0) as member_count,
 			lm.id, lm.sender_id, lm.body_text, lm.created_at
@@ -663,7 +767,7 @@ func (r *ConversationRepository) GetUserConversationsWithDetails(ctx context.Con
 		var lastMsgCreatedAt *time.Time
 
 		err := rows.Scan(
-			&c.ID, &c.Type, &c.Title,
+			&c.ID, &c.Type, &c.Title, &c.Description,
 			&c.CreatedBy, &c.CreatedAt, &c.UpdatedAt, &c.ArchivedAt,
 			&c.UnreadCount, &c.MemberCount,
 			&lastMsgID, &lastMsgSenderID, &lastMsgBody, &lastMsgCreatedAt,

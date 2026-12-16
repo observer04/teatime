@@ -22,13 +22,15 @@ const (
 
 // Conversation represents a chat (DM or group)
 type Conversation struct {
-	ID         uuid.UUID        `json:"id"`
-	Type       ConversationType `json:"type"`
-	Title      string           `json:"title,omitempty"` // only for groups
-	CreatedBy  *uuid.UUID       `json:"created_by,omitempty"`
-	CreatedAt  time.Time        `json:"created_at"`
-	UpdatedAt  time.Time        `json:"updated_at"`
-	ArchivedAt *time.Time       `json:"archived_at,omitempty"`
+	ID    uuid.UUID        `json:"id"`
+	Type  ConversationType `json:"type"`
+	Title string           `json:"title,omitempty"` // only for groups
+	// Description is the optional group "about" text (groups only).
+	Description string     `json:"description,omitempty"`
+	CreatedBy   *uuid.UUID `json:"created_by,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	ArchivedAt  *time.Time `json:"archived_at,omitempty"`
 
 	// Populated on fetch
 	Members     []ConversationMember `json:"members,omitempty"`
@@ -36,6 +38,8 @@ type Conversation struct {
 	LastMessage *Message             `json:"last_message,omitempty"`
 	OtherUser   *PublicUser          `json:"other_user,omitempty"` // For DMs
 	MemberCount int                  `json:"member_count,omitempty"`
+	// BlockedByMe is set on single-conversation fetches for DMs when the caller has blocked the other user.
+	BlockedByMe bool `json:"blocked_by_me,omitempty"`
 }
 
 // ConversationMember represents a user's membership in a conversation

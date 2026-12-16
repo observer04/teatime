@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { X, Search, MessageCircle } from 'lucide-react';
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
 import api from '../services/api';
+import { initialsFor, userDisplayName } from '../lib/conversationInfo';
 
 export default function NewChatModal({ isOpen, onClose, onChatStarted, currentUserId }) {
   const [searchQuery, setSearchQuery] = useState('');
@@ -130,11 +131,11 @@ export default function NewChatModal({ isOpen, onClose, onChatStarted, currentUs
               <Avatar className="w-10 h-10">
                 <AvatarImage src={user.avatar_url} alt={user.username} />
                 <AvatarFallback className="bg-primary/10 text-primary">
-                  {user.username.slice(0, 2).toUpperCase()}
+                  {initialsFor(userDisplayName(user))}
                 </AvatarFallback>
               </Avatar>
               <div className="flex-1 text-left">
-                <div className="font-medium">{user.display_name || user.username}</div>
+                <div className="font-medium">{userDisplayName(user)}</div>
                 <div className="text-sm text-muted-foreground">@{user.username}</div>
               </div>
               {startingChat === user.id ? (
